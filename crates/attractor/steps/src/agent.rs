@@ -28,7 +28,7 @@ use std::env;
 use std::time::{Duration, Instant};
 
 pub use backend::AgentBackend;
-use backend::{AgentError, Prompt, Session};
+use backend::{AcpOpen, AgentError, Prompt, Session, unless_cancelled};
 use execution::ExecutionIdentity;
 use execution::controls::LiveTurns;
 use frontend_attractor::Policy;
@@ -37,12 +37,13 @@ use frontend_attractor::kinds::{
 };
 use frontend_attractor::mcps::McpServer;
 use frontend_attractor::subagents::SubagentConfig;
-use ir::{LogStream, Metrics, Outcome, StepKindId, Value};
+use ir::{Attempt, FiringId, LogStream, Metrics, Outcome, StepKindId, Value};
 use pebble_coding_agent::ShutdownReason;
 use serde::Deserialize;
 use serde_json::json;
 use smol_str::SmolStr;
-use steps::{ProgressError, Step, StepCtx};
+use steps::{ProgressError, ProgressSender, Step, StepCtx};
+use tokio::time::{self, timeout_at};
 
 use crate::acp::{AgentCommand, EnvValue, Opened};
 use crate::blobs::{self, OutputStore};
@@ -499,35 +500,73 @@ impl AgentStep {
                 (plan.clone(), Resume::Fresh(plan))
             }
         };
+        // The node's timeout starts here for an ACP node: claiming its
+        // thread, starting its agent and opening its session count against
+        // it. A value the host delivers meanwhile waits for the first turn.
+        let opening = Instant::now();
+        let deadline = config
+            .timeout_ms
+            .map(|ms| opening + Duration::from_millis(ms));
+        let mut deferred = Vec::new();
         // Before the node touches the session, the thread is recorded as
         // lost, and the record is durable before the session is opened: a
         // run that crashes from here on, and resumes from its log, must not
         // resume a conversation this node may already have moved. The node
-        // records the session it keeps once its turns are done.
+        // records the session it keeps once its turns are done. A claim that
+        // is not written (cancelled, timed out, refused) leaves the loss to
+        // the wrapper's record.
         if config.backend == AgentBackend::Acp
             && retain_thread
             && let Some(thread) = &resolved.thread
         {
-            *recorded = true;
-            if let Err(error) = claim_acp_thread(
-                ctx,
-                sessions.as_deref(),
+            if let Some(sessions) = &sessions {
+                sessions.mark_lost(thread);
+            }
+            let claim = claim_acp_thread(
+                &ctx.logs,
+                ctx.firing,
+                ctx.attempt,
                 &config.node,
                 thread,
                 acp_agent.as_deref(),
-            )
-            .await
-            {
-                return fail(
-                    format!(
-                        "the thread `{thread}` could not be recorded as taken before its session \
-                         was opened: {error}"
-                    ),
-                    RETRY_REQUESTED_CLASS,
-                );
+            );
+            let claim = async {
+                match deadline {
+                    Some(deadline) => timeout_at(time::Instant::from_std(deadline), claim)
+                        .await
+                        .ok(),
+                    None => Some(claim.await),
+                }
+            };
+            match unless_cancelled(&mut ctx.control, &mut deferred, claim).await {
+                None => return Outcome::cancelled(),
+                Some(None) => {
+                    return fail(
+                        format!(
+                            "the thread `{thread}` could not be recorded as taken within the \
+                             node's timeout"
+                        ),
+                        RETRY_REQUESTED_CLASS,
+                    );
+                }
+                Some(Some(Err(error))) => {
+                    return fail(
+                        format!(
+                            "the thread `{thread}` could not be recorded as taken before its \
+                             session was opened: {error}"
+                        ),
+                        RETRY_REQUESTED_CLASS,
+                    );
+                }
+                Some(Some(Ok(()))) => *recorded = true,
             }
         }
-        let open = Box::pin(Session::open(&config, ctx, resume, acp_resume.as_deref()));
+        let acp = AcpOpen {
+            resume: acp_resume.as_deref(),
+            deadline,
+            deferred,
+        };
+        let open = Box::pin(Session::open(&config, ctx, resume, acp));
         let opened = open.await;
         if config.backend == AgentBackend::Acp {
             let resumed = opened
@@ -682,42 +721,43 @@ async fn keep_acp_thread(
         }
     }
     let session = kept.as_ref().map(|kept| kept.session.as_str());
-    let _ = ctx
-        .logs
-        .send(acp_session_event(ctx, node, thread, agent, session))
-        .await;
+    let event = acp_session_event(ctx.firing, ctx.attempt, node, thread, agent, session);
+    let _ = ctx.logs.send(event).await;
 }
 
-/// The thread taken by a node about to open its session: lost in the run,
-/// and a loss event the run's stores have written, which a run resumed
-/// after a crash reads.
+/// The run's stores' record that the thread is taken (a loss event), which
+/// a run resumed after a crash reads: the node opens its session only once
+/// it is written. The caller marks the thread lost in the run first.
 async fn claim_acp_thread(
-    ctx: &StepCtx,
-    sessions: Option<&SessionService>,
+    logs: &ProgressSender,
+    firing: FiringId,
+    attempt: Attempt,
     node: &str,
     thread: &str,
     agent: Option<&str>,
 ) -> Result<(), ProgressError> {
-    if let Some(sessions) = sessions {
-        sessions.mark_lost(thread);
-    }
-    ctx.logs
-        .send_acked(acp_session_event(ctx, node, thread, agent, None))
-        .await
+    logs.send_acked(acp_session_event(
+        firing, attempt, node, thread, agent, None,
+    ))
+    .await
 }
 
+/// `agent` is the command's identity, its program and arguments as JSON
+/// text; the event holds the array itself.
 fn acp_session_event(
-    ctx: &StepCtx,
+    firing: FiringId,
+    attempt: Attempt,
     node: &str,
     thread: &str,
     agent: Option<&str>,
     session: Option<&str>,
 ) -> ir::StepEvent {
+    let agent = agent.and_then(|agent| serde_json::from_str::<serde_json::Value>(agent).ok());
     ir::StepEvent::Custom(json!({
         "kind": ACP_SESSION_EVENT,
         "node": node,
-        "firing": ctx.firing,
-        "attempt": ctx.attempt,
+        "firing": firing,
+        "attempt": attempt,
         "thread": thread,
         "agent": agent,
         "session": session,

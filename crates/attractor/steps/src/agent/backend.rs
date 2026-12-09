@@ -1,6 +1,7 @@
 //! The two agent transports share the step's output contract and repair loop.
 
 use std::collections::BTreeMap;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use smol_str::SmolStr;
 use steps::{SECRET_UNAVAILABLE_CLASS, StepCtx};
 use tokio::sync::mpsc;
-use tokio::time::{self, timeout, timeout_at};
+use tokio::time::{self, timeout_at};
 
 use super::AgentConfig;
 use crate::acp::{AcpError, AcpHooks, Client, Opened, Stage};
@@ -106,6 +107,37 @@ impl AgentError {
         }
     }
 }
+/// What an ACP node opens its session with.
+pub(crate) struct AcpOpen<'a> {
+    /// The session the node's thread holds for this agent, to resume.
+    pub resume:   Option<&'a str>,
+    /// Where the node's timeout ends, counted from before its thread's
+    /// claim.
+    pub deadline: Option<Instant>,
+    /// What the host delivered (steering, an interrupt) before the session
+    /// opened, for its first turn.
+    pub deferred: Vec<Value>,
+}
+
+/// `future`, unless the node is cancelled first (`None`). A value the host
+/// delivers meanwhile is kept in `deferred` for the session's first turn.
+pub(crate) async fn unless_cancelled<T>(
+    control: &mut mpsc::Receiver<Control>,
+    deferred: &mut Vec<Value>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    let mut future = pin!(future);
+    loop {
+        tokio::select! {
+            output = &mut future => return Some(output),
+            control = control.recv() => match control {
+                Some(Control::Deliver(value)) => deferred.push(value),
+                _ => return None,
+            },
+        }
+    }
+}
+
 /// `future` within `limit`, the deadline the node's timeout of so many
 /// milliseconds sets: past it, the opening timed out.
 async fn within<T>(
@@ -145,15 +177,16 @@ impl From<AcpError> for AgentError {
 impl Session {
     /// Open the node's session. `resume` says where a native conversation
     /// comes from (a plan's route, or a retained export with the plan it
-    /// carries); an ACP node ignores it (ACP runs no fallback). `acp_resume`
-    /// names the ACP session a node continuing its thread resumes; the
-    /// client starts a new one when the agent cannot, and
-    /// [`Session::acp_session`] says which it got.
+    /// carries); an ACP node ignores it (ACP runs no fallback). `acp` names
+    /// the ACP session a node continuing its thread resumes (the client
+    /// starts a new one when the agent cannot, and [`Session::acp_session`]
+    /// says which it got), the deadline the node's timeout set, and what
+    /// the host delivered before the session opened.
     pub(crate) async fn open(
         config: &AgentConfig,
         ctx: &mut StepCtx,
         resume: Resume,
-        acp_resume: Option<&str>,
+        acp: AcpOpen<'_>,
     ) -> Result<Self, AgentError> {
         match config.backend {
             AgentBackend::Api => NativeSession::open(config, ctx, resume)
@@ -189,21 +222,29 @@ impl Session {
                     scope:   ctx.scope,
                     masker:  ctx.secrets.masker(),
                 };
-                // The node's timeout starts here: starting the agent (a
-                // spawn layer resolving its credentials, say), readying its
-                // hooks and opening its session (a held session waited for,
-                // above all) all count against it.
-                let opening = Instant::now();
-                let deadline = config
-                    .timeout_ms
-                    .map(|ms| opening + Duration::from_millis(ms));
+                // The deadline counts from before the thread's claim:
+                // starting the agent (a spawn layer resolving its
+                // credentials, say), readying its hooks and opening its
+                // session (a held session waited for, above all) all count
+                // against it. A cancel stops any of them.
+                let AcpOpen {
+                    resume: acp_resume,
+                    deadline,
+                    mut deferred,
+                } = acp;
                 let limit = deadline.zip(config.timeout_ms);
-                // A spawn cut off by the timeout has no process to stop yet,
-                // or one the executor's scope release fences.
-                let spawn = Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage);
-                let mut client = match within(limit, spawn).await {
+                // A spawn cut off has no process to stop yet, or one the
+                // executor's scope release fences.
+                let spawn = within(
+                    limit,
+                    Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage),
+                );
+                let spawned = unless_cancelled(&mut ctx.control, &mut deferred, spawn).await;
+                let mut client = match spawned.unwrap_or(Err(AcpError::Cancelled)) {
                     Ok(client) => client,
-                    Err(timed_out @ AcpError::OpeningTimedOut(_)) => return Err(timed_out.into()),
+                    Err(error @ (AcpError::OpeningTimedOut(_) | AcpError::Cancelled)) => {
+                        return Err(error.into());
+                    }
                     Err(error) => {
                         return Err(AgentError::failed("spawn_failed", error.to_string()));
                     }
@@ -240,20 +281,23 @@ impl Session {
                 // `session/new`, an authentication) waits within the
                 // timeout: an agent that never answers one is terminated.
                 let workspace = ctx.env.workspace_path();
-                let opened = within(limit, async {
+                let open = within(limit, async {
                     if let Some(hooks) = hooks {
                         client.with_hooks(hooks).await;
                     }
                     client
                         .open_session(workspace, subagents, acp_resume, deadline)
                         .await
-                })
-                .await;
+                });
+                let opened = unless_cancelled(&mut ctx.control, &mut deferred, open)
+                    .await
+                    .unwrap_or(Err(AcpError::Cancelled));
                 if let Err(error) = opened {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());
                 }
-                client.opened_in(opening.elapsed());
+                client.first_turn_by(deadline);
+                client.defer(deferred);
                 Ok(Self::Acp(Box::new(client)))
             }
         }
@@ -283,13 +327,19 @@ impl Session {
         match self {
             Self::Acp(client) => {
                 let text = prompt.assembled();
-                // The first turn has what opening the session left of the
-                // timeout.
-                let budget = deadline.map(|d| d.saturating_sub(client.take_opening()));
-                let turn = client.prompt(&text, control, grace);
-                let result = match budget {
-                    Some(budget) => timeout(budget, turn).await.ok(),
-                    None => Some(turn.await),
+                // The first turn ends where the node's deadline does, which
+                // opening the session counted against; a later one has the
+                // whole timeout. A turn with no time left is not sent.
+                let ends = client
+                    .take_first_turn_deadline()
+                    .or_else(|| deadline.map(|d| Instant::now() + d));
+                let result = match ends {
+                    Some(ends) if ends <= Instant::now() => None,
+                    Some(ends) => {
+                        let turn = client.prompt(&text, control, grace);
+                        timeout_at(time::Instant::from_std(ends), turn).await.ok()
+                    }
+                    None => Some(client.prompt(&text, control, grace).await),
                 };
                 let Some(result) = result else {
                     client.terminate(grace).await;

@@ -75,7 +75,6 @@ mod command;
 mod hooks;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -196,9 +195,12 @@ pub struct Client {
     opened:       Option<Opened>,
     exited:       bool,
     exit_grace:   Duration,
-    /// How long opening the session took, which the first turn's deadline
-    /// is charged with.
-    opening:      Duration,
+    /// Where the first turn must end: the node's deadline, which opening
+    /// the session counted against.
+    first_turn:   Option<Instant>,
+    /// What the host delivered before the session opened, sent after the
+    /// first prompt as steering is.
+    deferred:     VecDeque<String>,
     stderr_tail:  String,
     hooks:        Option<Arc<AcpHooks>>,
     /// The envelope sequence, per connection.
@@ -264,7 +266,8 @@ impl Client {
             opened: None,
             exited: false,
             exit_grace: env.grace(),
-            opening: Duration::ZERO,
+            first_turn: None,
+            deferred: VecDeque::new(),
             stderr_tail: String::new(),
             hooks: None,
             seq: 0,
@@ -303,15 +306,27 @@ impl Client {
     }
 
     /// The root session, once one is open.
-    /// Record how long opening the session took.
-    pub fn opened_in(&mut self, opening: Duration) {
-        self.opening = opening;
+    /// Where the first turn must end, the node's deadline.
+    pub fn first_turn_by(&mut self, deadline: Option<Instant>) {
+        self.first_turn = deadline;
     }
 
-    /// The time opening the session took, once: the first turn's deadline
-    /// is charged with it, later turns are not.
-    pub fn take_opening(&mut self) -> Duration {
-        mem::take(&mut self.opening)
+    /// The first turn's deadline, once: later turns have the whole timeout.
+    pub fn take_first_turn_deadline(&mut self) -> Option<Instant> {
+        self.first_turn.take()
+    }
+
+    /// Keep what the host delivered before the session opened: steering
+    /// text, or an interrupt's, follows the first prompt. A plain interrupt
+    /// has no turn to stop yet.
+    pub fn defer(&mut self, values: Vec<Value>) {
+        for value in values {
+            let text = match Interrupt::from_value(&value) {
+                Some(interrupt) => interrupt.steer,
+                None => steer_text(&value),
+            };
+            self.deferred.extend(text);
+        }
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -886,6 +901,7 @@ impl Client {
             .ok_or_else(|| AcpError::Protocol("no session".into()))?;
         let mut turn = Turn::default();
         let mut pending = VecDeque::from([text.to_string()]);
+        pending.extend(self.deferred.drain(..));
         while let Some(prompt) = pending.pop_front() {
             let id = self
                 .request(
