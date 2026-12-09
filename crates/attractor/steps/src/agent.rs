@@ -447,12 +447,18 @@ impl AgentStep {
             .then(|| config.command().ok().map(|command| command.identity()))
             .flatten();
         let mut acp_resume: Option<String> = None;
+        // The agent last said the session was still held, and no node has
+        // touched it since.
+        let mut acp_held = false;
         if let Some(agent) = &acp_agent
             && resolved.fidelity == Fidelity::Full
             && let Some(thread) = resolved.thread.clone()
         {
             match sessions::acp_thread(ctx, sessions.as_deref(), &thread) {
-                AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
+                AcpLookup::Kept(kept) if &kept.agent == agent => {
+                    acp_held = sessions.as_deref().is_some_and(|s| s.held(&thread));
+                    acp_resume = Some(kept.session);
+                }
                 // Another agent's conversation is lost to this one: the new
                 // session starts from the preamble, as after any loss.
                 AcpLookup::Kept(kept) => {
@@ -566,6 +572,7 @@ impl AgentStep {
         }
         let acp = AcpOpen {
             resume: acp_resume.as_deref(),
+            held: acp_held,
             deadline,
             deferred,
         };
@@ -582,12 +589,18 @@ impl AgentStep {
                     }
                     record_thread(ctx, &config, &resolved, resumed).await;
                 }
-                // The agent still held the session the node was to resume:
-                // a session is moved only by a prompt, and the node sent
-                // none, so the thread keeps the session, and a retry or the
-                // next node asks for it again rather than starting a new one
-                // while something may still be moving it.
-                Err(AgentError::SessionHeld(_)) => {
+                // The agent said the session the node was to resume was
+                // still held, in this node or an earlier one, and the node
+                // failed before it opened the session (any way but a
+                // cancel): a session is moved only by a prompt, and the node
+                // sent none, so the thread keeps the session, and a retry or
+                // the next node asks for it again rather than starting a new
+                // one while something may still be moving it.
+                Err(error)
+                    if matches!(error, AgentError::SessionHeld(_))
+                        || (acp_held && !matches!(error, AgentError::Cancelled)) =>
+                {
+                    record_thread(ctx, &config, &resolved, false).await;
                     if let (Some(agent), Some(session), Some(thread)) =
                         (&acp_agent, &acp_resume, &resolved.thread)
                     {
@@ -764,9 +777,10 @@ async fn keep_acp_thread(
 }
 
 /// The thread keeps `kept`, a session the agent still held, which the node
-/// therefore never prompted. The record says so (`untouched`), so a run resumed
-/// after a crash resumes the session even in this node's firing, which
-/// otherwise reads its own record as a session it may have moved.
+/// therefore never prompted; the next node resumes it as held. The record says
+/// so (`untouched`), so a run resumed after a crash resumes the session even in
+/// this node's firing, which otherwise reads its own record as a session it may
+/// have moved.
 async fn keep_untouched_acp_thread(
     ctx: &StepCtx,
     sessions: Option<&SessionService>,
@@ -775,7 +789,7 @@ async fn keep_untouched_acp_thread(
     kept: AcpThread,
 ) {
     if let Some(sessions) = sessions {
-        sessions.retain_acp(thread, kept.clone());
+        sessions.retain_held_acp(thread, kept.clone());
     }
     let mut event = acp_session_event(
         ctx.firing,

@@ -211,6 +211,10 @@ pub struct SessionService {
     /// continues only what its own backend holds for the thread; any other
     /// history is lost to it.
     used:     Mutex<HashSet<String>>,
+    /// Threads whose ACP session the agent last said was still held, which
+    /// no node has touched since: a node resuming it never falls back to a
+    /// new session the earlier one may still be moving.
+    held:     Mutex<HashSet<String>>,
 }
 
 impl SessionService {
@@ -236,6 +240,10 @@ impl SessionService {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(thread.to_owned(), retained);
         self.acp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
+        self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
@@ -275,7 +283,29 @@ impl SessionService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
         self.settle(thread);
+    }
+
+    /// Keep an ACP session the agent still held, which the node therefore
+    /// never touched: the next node resumes it as held.
+    pub fn retain_held_acp(&self, thread: &str, kept: AcpThread) {
+        self.retain_acp(thread, kept);
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(thread.to_owned());
+    }
+
+    /// Whether the agent last said the thread's ACP session was still held.
+    pub fn held(&self, thread: &str) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(thread)
     }
 
     /// The thread's conversation was discarded (the node failed or was
@@ -287,6 +317,10 @@ impl SessionService {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
         self.retained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
+        self.held
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
@@ -506,6 +540,25 @@ mod tests {
         };
         sessions.retain_acp("t", second.clone());
         assert_eq!(sessions.acp("t"), Some(second));
+    }
+
+    /// A held session stays held until a node opens it or the thread is
+    /// lost.
+    #[test]
+    fn a_held_session_stays_held_until_the_thread_moves_on() {
+        let sessions = SessionService::new();
+        let held = AcpThread {
+            session: "s-1".into(),
+            agent:   "codex-acp".into(),
+        };
+        sessions.retain_held_acp("t", held.clone());
+        assert_eq!(sessions.acp("t"), Some(held.clone()));
+        assert!(sessions.held("t"));
+        sessions.retain_acp("t", held.clone());
+        assert!(!sessions.held("t"), "a node opened it");
+        sessions.retain_held_acp("t", held);
+        sessions.mark_lost("t");
+        assert!(!sessions.held("t"), "the thread was lost");
     }
 
     /// A native node finds nothing of its own to continue once an ACP node

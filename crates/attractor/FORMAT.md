@@ -670,11 +670,12 @@ its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
 and never past the node's `timeout`. Once the agent has said the session is
 held, opening never falls back to a new session the earlier one may still
-be moving: a session still held after that minute or at the timeout, or any
-other failure to open it but a cancel (another refusal, the agent exiting),
-fails the node (`retry_requested`), and since a session is moved only by a
-prompt and the node sent none, the thread keeps it, so the node's retry or
-the next node asks for it again. The thread's claim (below), starting
+be moving: a session still held after that minute or at the timeout, or
+another refusal, fails the node (`retry_requested`). A node that fails to
+open a held session, any way but a cancel (those, the agent exiting, a
+secret it cannot resolve), keeps it on the thread, since a session is moved
+only by a prompt and the node sent none; the node's retry or the next node
+asks for it again, still as held, until one opens it. The thread's claim (below), starting
 the agent (its spawn, with any layer the executor puts on it) and opening
 its session count against the timeout: a claim not written, a spawn not
 finished when it runs out, or an agent that has not answered an opening
@@ -686,7 +687,8 @@ the timeout does, and is not sent when nothing is left. A cancel stops any
 of these at once, and what the host delivers meanwhile (steering, an
 interrupt's text) follows the first prompt. A node running
 another command starts a new session and says so. It, and an agent that
-does not advertise resuming or refuses the session, gets a new session and
+does not advertise resuming or refuses the session (one it has not said is
+held), gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A node that
 fails or is cancelled loses the thread, however it does: before its command
 is read, before its session opens, or in a turn; the one exception is a
@@ -716,8 +718,9 @@ Fabro's own ACP backend never reuses a session; this is Petri's extension.
 
 Each resolution is a `StepEvent::Custom` with `kind = "attractor.thread"`
 (`node`, `firing`, `attempt`, `fidelity`, `fidelity_source`, `thread`,
-`thread_source`, `reused`, `backend`). An ACP node records it once its
-session is open, so `reused` says whether the session was resumed.
+`thread_source`, `reused`, `backend`). An ACP node records it once it has
+tried to open its session, so `reused` says whether the session was
+resumed.
 
 ### Hooks
 

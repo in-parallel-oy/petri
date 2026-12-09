@@ -178,6 +178,15 @@ pub enum AcpError {
          for {waited_ms}ms"
     )]
     HeldPastWait { session: String, waited_ms: u64 },
+    /// The agent refused the session to resume for another reason once it
+    /// had said the session was held, in this node or an earlier one. That
+    /// is no sign the session was let go, so the node does not start a new
+    /// one.
+    #[error(
+        "the agent refused session `{session}` ({message}) after saying it was still held; the \
+         node does not start a new session while the earlier one may still be moving"
+    )]
+    RefusedWhileHeld { session: String, message: String },
     /// Starting the agent or opening its session outlived the node's
     /// timeout.
     #[error("starting the agent or opening its session outlived the node's timeout ({0}ms)")]
@@ -796,6 +805,11 @@ impl Client {
                 if self.resume_session(cwd, session, deadline).await? {
                     return Ok(());
                 }
+            } else if self.held {
+                return Err(AcpError::RefusedWhileHeld {
+                    session: session.to_owned(),
+                    message: "it does not advertise `session/resume`".to_owned(),
+                });
             } else {
                 self.log_line(
                     "the agent does not advertise `session/resume`; this node starts a new session"
@@ -865,13 +879,14 @@ impl Client {
                     time::sleep(SESSION_HELD_RETRY).await;
                     waited += SESSION_HELD_RETRY;
                 }
-                // A refusal while the node waits for a held session is no
-                // sign the session was let go: the node fails rather than
-                // start a new one the earlier one may still be moving.
-                Err(AcpError::Rejected { .. }) if !waited.is_zero() => {
-                    return Err(AcpError::HeldPastWait {
-                        session:   session.to_owned(),
-                        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                // A refusal once the agent said the session was held, here
+                // or in an earlier node, is no sign it was let go: the node
+                // fails rather than start a new one the earlier one may
+                // still be moving.
+                Err(AcpError::Rejected { message, .. }) if self.held => {
+                    return Err(AcpError::RefusedWhileHeld {
+                        session: session.to_owned(),
+                        message,
                     });
                 }
                 Err(AcpError::Rejected { message, .. }) => {
@@ -891,6 +906,12 @@ impl Client {
     /// held, so the node never touched it.
     pub fn was_held(&self) -> bool {
         self.held
+    }
+
+    /// The session to resume was still held when an earlier node gave up on
+    /// it: opening never falls back to a new session.
+    pub fn resuming_held(&mut self) {
+        self.held = true;
     }
 
     /// One session-opening request. An `auth_required` answer authenticates

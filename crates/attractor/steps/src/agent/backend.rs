@@ -118,6 +118,8 @@ impl AgentError {
 pub(crate) struct AcpOpen<'a> {
     /// The session the node's thread holds for this agent, to resume.
     pub resume:   Option<&'a str>,
+    /// Whether the agent last said that session was still held.
+    pub held:     bool,
     /// Where the node's timeout ends, counted from before its thread's
     /// claim.
     pub deadline: Option<Instant>,
@@ -236,6 +238,7 @@ impl Session {
                 // against it. A cancel stops any of them.
                 let AcpOpen {
                     resume: acp_resume,
+                    held: acp_held,
                     deadline,
                     mut deferred,
                 } = acp;
@@ -291,6 +294,9 @@ impl Session {
                 let open = within(limit, async {
                     if let Some(hooks) = hooks {
                         client.with_hooks(hooks).await;
+                    }
+                    if acp_held {
+                        client.resuming_held();
                     }
                     client
                         .open_session(workspace, subagents, acp_resume, deadline)

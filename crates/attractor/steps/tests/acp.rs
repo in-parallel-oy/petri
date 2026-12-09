@@ -1484,3 +1484,91 @@ async fn a_refusal_after_a_held_one_fails_the_node_and_keeps_the_session() {
         assert_eq!(last["untouched"], json!(true), "{node}: {last}");
     }
 }
+
+/// The next node remembers that the agent said the thread's session was
+/// held: refused for another reason the first time it asks, it fails rather
+/// than start a new session, and the thread keeps the session.
+#[tokio::test]
+async fn the_next_node_after_a_held_session_does_not_start_a_new_one_when_refused() {
+    let dir = RunDir::new("acp-thread-held-next-refused");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            start -> a -> b -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let script = agent.to_str().expect("utf-8");
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("retry_requested"),
+        "{}",
+        output_of(&report, "c")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let c = records
+        .iter()
+        .rfind(|r| r["node"] == "c")
+        .unwrap_or_else(|| panic!("c's record: {records:?}"));
+    assert_eq!(c["session"], json!(first), "{c}");
+    assert_eq!(c["untouched"], json!(true), "{c}");
+}
+
+/// A cancel while the node waits for a held session loses the thread, as
+/// any cancelled node does.
+#[tokio::test]
+async fn a_cancel_during_a_held_wait_loses_the_thread() {
+    let dir = RunDir::new("acp-thread-held-cancel");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_HELD", "1000"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let driver = runtime(&dir, MapSecrets::empty()).driver(graph);
+    let handle = driver.handle();
+    let run = tokio::spawn(driver.run());
+    let waited = Instant::now();
+    while !resumed.exists() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "b never asked for the session"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    handle.cancel(CancelScopeId::ROOT).await;
+    let report = timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the run ends")
+        .expect("the driver finishes");
+    assert_eq!(status_of(&report, "b").as_deref(), Some("cancelled"));
+    let b = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|r| r["node"] == "b")
+        .expect("b's record");
+    assert!(b["session"].is_null(), "{b}");
+}
