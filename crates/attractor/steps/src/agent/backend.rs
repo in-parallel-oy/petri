@@ -121,15 +121,18 @@ pub(crate) const ACP_RESTRICTED_PERMISSIONS: &str =
 /// What an ACP node opens its session with.
 pub(crate) struct AcpOpen<'a> {
     /// The session the node's thread holds for this agent, to resume.
-    pub resume:   Option<&'a str>,
+    pub resume:      Option<&'a str>,
     /// Whether the agent last said that session was still held.
-    pub held:     bool,
+    pub held:        bool,
     /// Where the node's timeout ends, counted from before its thread's
     /// claim.
-    pub deadline: Option<Instant>,
+    pub deadline:    Option<Instant>,
     /// What the host delivered (steering, an interrupt) before the session
     /// opened, for its first turn.
-    pub deferred: Vec<Value>,
+    pub deferred:    Vec<Value>,
+    /// The thread's record that `resume` is held, which the client writes,
+    /// acknowledged, the first time the agent says so.
+    pub held_record: Option<ir::StepEvent>,
 }
 
 /// `future`, unless the node is cancelled first (`None`). A value the host
@@ -245,6 +248,7 @@ impl Session {
                     held: acp_held,
                     deadline,
                     mut deferred,
+                    held_record,
                 } = acp;
                 let limit = deadline.zip(config.timeout_ms);
                 // A spawn cut off has no process to stop yet, or one the
@@ -301,6 +305,8 @@ impl Session {
                     }
                     if acp_held {
                         client.resuming_held();
+                    } else if let Some(record) = held_record {
+                        client.recording_held(record);
                     }
                     client
                         .open_session(workspace, subagents, acp_resume, deadline)
