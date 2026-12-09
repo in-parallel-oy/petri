@@ -115,6 +115,10 @@ impl AgentError {
     }
 }
 /// What an ACP node opens its session with.
+/// Why an ACP node with restricted permissions fails.
+pub(crate) const ACP_RESTRICTED_PERMISSIONS: &str =
+    "backend=acp cannot enforce restricted agent permissions; use backend=api";
+
 pub(crate) struct AcpOpen<'a> {
     /// The session the node's thread holds for this agent, to resume.
     pub resume:   Option<&'a str>,
@@ -206,7 +210,7 @@ impl Session {
                 {
                     return Err(AgentError::failed(
                         "unsupported_permissions",
-                        "backend=acp cannot enforce restricted agent permissions; use backend=api",
+                        ACP_RESTRICTED_PERMISSIONS,
                     ));
                 }
                 let command = config

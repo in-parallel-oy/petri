@@ -1751,3 +1751,35 @@ async fn a_held_session_is_resumed_after_a_crash() {
     assert_eq!(status_of(&report, "c").as_deref(), Some("success"));
     assert_eq!(session_of_turn(&report, "c"), first);
 }
+
+/// A node that fails before it claims a held session's thread (a command
+/// that does not parse, a config it rejects) leaves the session there.
+#[tokio::test]
+async fn a_node_failing_before_its_claim_leaves_a_held_session() {
+    for broken in ["a command that does not parse", "too many output retries"] {
+        let dir = RunDir::new("acp-thread-held-early");
+        let mut graph = held_graph(&dir);
+        let c = node_config(&mut graph, "c");
+        if broken == "a command that does not parse" {
+            c["acp"] = json!({ "config": { "command": "python3", "args": "not a list" } });
+        } else {
+            c["output_retries"] = json!(1000);
+        }
+        let report = run(&dir, graph, MapSecrets::empty()).await;
+        assert_ne!(
+            status_of(&report, "c").as_deref(),
+            Some("success"),
+            "{broken}"
+        );
+        assert_eq!(
+            status_of(&report, "d").as_deref(),
+            Some("success"),
+            "{broken}"
+        );
+        assert_eq!(
+            session_of_turn(&report, "d"),
+            session_of_turn(&report, "a"),
+            "{broken}"
+        );
+    }
+}

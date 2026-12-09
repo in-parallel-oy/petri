@@ -47,7 +47,6 @@ use tokio::time::{self, timeout_at};
 
 use crate::acp::{AgentCommand, EnvValue, Opened};
 use crate::blobs::{self, OutputStore};
-use crate::compaction;
 use crate::contract::{Contract, Parsed, repair_message, validate};
 use crate::fallback::{self, FrozenPlan, Plan, Route, StageRequest};
 use crate::fidelity::{
@@ -57,6 +56,7 @@ use crate::outcome::{ExplicitRoutes, Stage};
 use crate::pebble::{PebbleClient, Resume};
 use crate::sessions::{self, AcpLookup, AcpThread, Retained, SessionService};
 use crate::stage::{self, RunInfo};
+use crate::{compaction, permissions};
 
 pub const KIND: StepKindId = AGENT_KIND;
 
@@ -454,6 +454,21 @@ impl AgentStep {
         // conversation when the same agent holds it; the agent keeps the
         // conversation in the scope. Another agent starts fresh, and a lost
         // conversation degrades the node as on the native backend.
+        // A node the ACP backend cannot run (restricted permissions, a
+        // command that does not parse) fails before it claims the thread, so
+        // it touches nothing: a session the agent said it still held stays
+        // on the thread.
+        if config.backend == AgentBackend::Acp {
+            if permissions::effective(config.permissions, ctx) != crate::AgentPermissions::Full {
+                return fail(
+                    backend::ACP_RESTRICTED_PERMISSIONS.to_owned(),
+                    "unsupported_permissions",
+                );
+            }
+            if let Err(error) = config.command() {
+                return fail(error, "acp_unconfigured");
+            }
+        }
         let acp_agent = (config.backend == AgentBackend::Acp)
             .then(|| config.command().ok().map(|command| command.identity()))
             .flatten();
