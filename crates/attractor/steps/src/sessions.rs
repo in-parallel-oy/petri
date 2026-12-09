@@ -163,7 +163,8 @@ fn acp_thread_in_log<'a>(
         None => AcpLookup::Unused,
         Some(ThreadRecord::Native) => AcpLookup::Lost,
         // A firing's own record is a session it may have moved, unless it
-        // gave up waiting for the session without touching it.
+        // says the firing never prompted it (`untouched`): its claim, or a
+        // session it failed to open.
         Some(ThreadRecord::Acp(value))
             if &value["firing"] == firing && value["untouched"] != json!(true) =>
         {
@@ -175,7 +176,7 @@ fn acp_thread_in_log<'a>(
                     session: session.to_owned(),
                     agent,
                 };
-                if value["untouched"] == json!(true) {
+                if value["held"] == json!(true) {
                     AcpLookup::Held(kept)
                 } else {
                     AcpLookup::Kept(kept)
@@ -488,6 +489,7 @@ mod tests {
         } = &mut untouched
         {
             value["untouched"] = json!(true);
+            value["held"] = json!(true);
         }
         let events = [acp_session_by(1, "session", Some("s-1")), untouched];
         let held = AcpLookup::Held(AcpThread {

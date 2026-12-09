@@ -630,14 +630,19 @@ async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
         .iter()
         .map(|e| json!([e["node"], e["thread"], e["session"]]))
         .collect();
-    // Each node records the loss before it touches the session, then the
-    // session it keeps.
+    // Each node claims the thread before it opens a session: `a`, with
+    // nothing to resume, records the loss; `b` records the session it
+    // resumes as untouched, then the loss once it is open and before its
+    // first prompt. Each then records the session it keeps.
     assert_eq!(kept, [
         json!(["a", "t", null]),
         json!(["a", "t", first]),
+        json!(["b", "t", first]),
         json!(["b", "t", null]),
         json!(["b", "t", first]),
     ]);
+    let claim = &of_kind(&report, "attractor.thread.acp_session")[2];
+    assert_eq!(claim["untouched"], json!(true), "{claim}");
     let logs = log_lines(&report);
     assert!(
         logs.iter().any(|line| line.contains("is still held")),
@@ -787,17 +792,21 @@ async fn a_node_that_cannot_open_its_session_loses_the_thread() {
             .iter()
             .map(|e| json!([e["node"], e["session"]]))
             .collect();
-        assert_eq!(
-            kept[..4],
-            [
-                json!(["a", null]),
-                json!(["a", first]),
-                json!(["b", null]),
-                json!(["c", null]),
-            ],
-            "{broken}"
-        );
-        assert_eq!(kept[4][0], "c", "{broken}");
+        // `b` claims the session it would resume as untouched, then
+        // records the loss when it fails to open it; a command that does not
+        // parse fails before the claim, and the wrapper records the loss.
+        let b: &[Value] = if agent_known {
+            &[json!(["b", first]), json!(["b", null])]
+        } else {
+            &[json!(["b", null])]
+        };
+        let expected: Vec<Value> = [json!(["a", null]), json!(["a", first])]
+            .into_iter()
+            .chain(b.iter().cloned())
+            .chain([json!(["c", null])])
+            .collect();
+        assert_eq!(kept[..expected.len()], expected[..], "{broken}");
+        assert_eq!(kept[expected.len()][0], "c", "{broken}");
     }
 }
 
@@ -1141,7 +1150,8 @@ async fn a_node_rerun_after_keeping_its_session_does_not_resume_it() {
                 ev: StepEvent::Custom(value), ..
             } if value["kind"] == "attractor.thread.acp_session"
                 && value["node"] == "b"
-                && value["session"].is_string())
+                && value["session"].is_string()
+                && value["untouched"] != json!(true))
         })
         .expect("b keeps its session");
     let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
@@ -1433,9 +1443,17 @@ async fn a_retry_after_a_held_session_asks_for_it_again() {
     let records = of_kind(&report, "attractor.thread.acp_session");
     let kept: Vec<_> = records
         .iter()
-        .filter(|r| r["node"] == "b" && !r["session"].is_null())
+        .filter(|r| r["node"] == "b" && r["held"] == json!(true) && !r["session"].is_null())
         .collect();
-    assert_eq!(kept.len(), 2, "each attempt keeps a's session: {records:?}");
+    // Each attempt keeps it held; the retry's claim names it held too.
+    assert_eq!(kept.len(), 3, "each attempt keeps a's session: {records:?}");
+    assert!(
+        records
+            .iter()
+            .filter(|r| r["node"] == "b")
+            .all(|r| r["session"] == json!(first)),
+        "b never records the loss: {records:?}"
+    );
     for record in kept {
         assert_eq!(record["session"], json!(first), "{record}");
         assert_eq!(record["untouched"], json!(true), "{record}");
@@ -1630,10 +1648,12 @@ async fn any_failure_to_open_a_held_session_keeps_it_for_the_next_node() {
     assert_eq!(session_of_turn(&report, "d"), first);
 }
 
-/// A run store that refuses to write one node's claim on a thread.
+/// A run store that refuses to write one node's claim on a thread, or,
+/// with `opened`, the loss it records once its session is open.
 struct RefusingClaimOf {
-    node:  &'static str,
-    claim: Mutex<Option<u64>>,
+    node:   &'static str,
+    opened: bool,
+    claim:  Mutex<Option<u64>>,
 }
 
 #[async_trait::async_trait]
@@ -1645,9 +1665,12 @@ impl EventObserver for RefusingClaimOf {
         } = &record.event
             && value["kind"] == "attractor.thread.acp_session"
             && value["node"] == self.node
-            && value["session"].is_null()
+            && (!self.opened || value["session"].is_null())
         {
-            *self.claim.lock().expect("lock") = Some(record.seq);
+            let mut claim = self.claim.lock().expect("lock");
+            if claim.is_none() {
+                *claim = Some(record.seq);
+            }
         }
     }
 
@@ -1705,8 +1728,9 @@ async fn a_claim_not_written_keeps_a_held_session() {
     let graph = held_graph(&dir);
     let report = runtime(&dir, MapSecrets::empty())
         .observe(Arc::new(RefusingClaimOf {
-            node:  "c",
-            claim: Mutex::new(None),
+            node:   "c",
+            opened: false,
+            claim:  Mutex::new(None),
         }))
         .run(graph)
         .await
@@ -1926,4 +1950,68 @@ async fn a_node_resuming_a_held_session_ends_on_time_when_the_agent_never_answer
         .expect("c's record");
     assert_eq!(c["session"], json!(first), "{c}");
     assert_eq!(c["untouched"], json!(true), "{c}");
+}
+
+/// A node that cannot record its opened session as no longer untouched
+/// fails before its first prompt, and the thread keeps the session, which
+/// the next node resumes.
+#[tokio::test]
+async fn an_opened_session_not_recorded_stays_on_the_thread() {
+    let dir = RunDir::new("acp-thread-opened-refused");
+    let graph = held_graph(&dir);
+    let report = runtime(&dir, MapSecrets::empty())
+        .observe(Arc::new(RefusingClaimOf {
+            node:   "c",
+            opened: true,
+            claim:  Mutex::new(None),
+        }))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    let output = output_of(&report, "c");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("could not be recorded as opened")),
+        "{output}"
+    );
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), session_of_turn(&report, "a"));
+}
+
+/// A run that crashes while a node waits for a held session, before the
+/// node's record that it kept the session untouched is durable, still has
+/// the node's claim, which names the session untouched: the resumed run
+/// resumes it rather than start a new session the earlier one may still be
+/// moving.
+#[tokio::test]
+async fn a_crash_during_a_held_wait_still_resumes_the_session() {
+    let dir = RunDir::new("acp-thread-held-wait-crash");
+    let graph = held_graph(&dir);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    let first = session_of_turn(&report, "a");
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread.acp_session" && value["node"] == "b")
+        })
+        .expect("b claims the thread");
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    let (driver, _) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    let report = driver.run().await;
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "c"), first);
+    assert_eq!(session_of_turn(&report, "d"), first);
 }
