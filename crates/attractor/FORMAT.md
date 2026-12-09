@@ -668,10 +668,11 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`; the minute is wall-clock time from the
+and never past the node's `timeout`. The minute is wall-clock time from the
 agent's first saying the session is held (or, for a node resuming a session
-an earlier one found held, from its first ask), its answers' time included,
-so an agent that stops answering cannot keep the node waiting past it. Once the agent has said the session is
+an earlier one found held, from its first ask), its answers' time included:
+the last ask has one more 2-second interval to be answered, so an agent
+that stops answering keeps the node waiting no longer than that. Once the agent has said the session is
 held, opening never falls back to a new session the earlier one may still
 be moving: a session still held after that minute or at the timeout, or
 another refusal, fails the node (`retry_requested`). A node that fails to

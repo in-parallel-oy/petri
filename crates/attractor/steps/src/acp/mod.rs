@@ -187,6 +187,13 @@ pub enum AcpError {
          for {waited_ms}ms"
     )]
     HeldPastWait { session: String, waited_ms: u64 },
+    /// The agent stopped answering while the node asked again for a
+    /// session it had said it still held, and the wait ran out.
+    #[error(
+        "the agent stopped answering while the node asked again for session `{session}`, which \
+         it had said it still held ({waited_ms}ms after it first did)"
+    )]
+    HeldUnanswered { session: String, waited_ms: u64 },
     /// The agent refused the session to resume for another reason once it
     /// had said the session was held, in this node or an earlier one. That
     /// is no sign the session was let go, so the node does not start a new
@@ -871,7 +878,7 @@ impl Client {
                     match time::timeout_at(time::Instant::from_std(answer_by), request).await {
                         Ok(answered) => answered,
                         Err(_) => {
-                            return Err(AcpError::HeldPastWait {
+                            return Err(AcpError::HeldUnanswered {
                                 session:   session.to_owned(),
                                 waited_ms: millis_since(since),
                             });

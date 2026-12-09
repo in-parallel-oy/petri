@@ -1861,3 +1861,69 @@ async fn a_held_session_wait_ends_on_time_when_the_agent_stops_answering() {
     assert_eq!(b["session"], json!(first), "{b}");
     assert_eq!(b["untouched"], json!(true), "{b}");
 }
+
+/// A node resuming a session an earlier node found held waits for it no
+/// longer than the minute either, even when the agent never answers its
+/// first ask.
+#[tokio::test]
+async fn a_node_resuming_a_held_session_ends_on_time_when_the_agent_never_answers() {
+    let dir = RunDir::new("acp-thread-held-next-silent");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            start -> a -> b -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [agent.to_str().expect("utf-8")],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_SILENT_ON": "session/resume" },
+    }});
+    let started = Instant::now();
+    let report = timeout(
+        Duration::from_secs(120),
+        run(&dir, graph, MapSecrets::empty()),
+    )
+    .await
+    .expect("the held wait ends on time");
+    assert!(
+        started.elapsed() < Duration::from_secs(90),
+        "{:?}",
+        started.elapsed()
+    );
+    let output = output_of(&report, "c");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("stopped answering")),
+        "{output}"
+    );
+    let first = session_of_turn(&report, "a");
+    let c = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|r| r["node"] == "c")
+        .expect("c's record");
+    assert_eq!(c["session"], json!(first), "{c}");
+    assert_eq!(c["untouched"], json!(true), "{c}");
+}
