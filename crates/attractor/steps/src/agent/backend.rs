@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use execution::hooks::{HookPoint, HookServiceHandle};
 use frontend_attractor::kinds::RETRY_REQUESTED_CLASS;
@@ -207,13 +207,20 @@ impl Session {
                     client.with_hooks(Arc::new(hooks)).await;
                 }
                 let subagents = command.is_codex_acp();
+                // The node's timeout starts here: opening the session (a
+                // held session waited for, above all) counts against it.
+                let opening = Instant::now();
+                let deadline = config
+                    .timeout_ms
+                    .map(|ms| opening + Duration::from_millis(ms));
                 if let Err(error) = client
-                    .open_session(ctx.env.workspace_path(), subagents, acp_resume)
+                    .open_session(ctx.env.workspace_path(), subagents, acp_resume, deadline)
                     .await
                 {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());
                 }
+                client.opened_in(opening.elapsed());
                 Ok(Self::Acp(Box::new(client)))
             }
         }
@@ -243,9 +250,12 @@ impl Session {
         match self {
             Self::Acp(client) => {
                 let text = prompt.assembled();
+                // The first turn has what opening the session left of the
+                // timeout.
+                let budget = deadline.map(|d| d.saturating_sub(client.take_opening()));
                 let turn = client.prompt(&text, control, grace);
-                let result = match deadline {
-                    Some(deadline) => timeout(deadline, turn).await.ok(),
+                let result = match budget {
+                    Some(budget) => timeout(budget, turn).await.ok(),
                     None => Some(turn.await),
                 };
                 let Some(result) = result else {

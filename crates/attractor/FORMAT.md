@@ -648,7 +648,11 @@ agent advertises `sessionCapabilities.resume`; `session/resume` replays
 nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
-that held it exits) is asked for again every 2 seconds for up to a minute. A node running
+that held it exits) is asked for again every 2 seconds for up to a minute,
+and never past the node's `timeout`, which opening the session counts
+against: a session still held when the timeout runs out fails the node as
+a turn that outlives the timeout does, and the first turn has what opening
+left of the timeout. A node running
 another command starts a new session and says so. An agent that does not
 advertise resuming, or refuses the session, gets a new session and the node
 reads `full` as `summary:high`, as for any lost conversation. A failed node
