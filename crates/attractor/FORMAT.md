@@ -722,10 +722,11 @@ its turns are done. A run that crashes mid-node so resumes from its log
 with the thread lost once the node may have prompted its session, and
 with the session still on the thread, as held if its record says so,
 before then,
-including while the node waited for a held session. (A session the agent
-first says is held while the node opens it is recorded held only when the
-node gives up on it; a crash before that resumes it as kept, so a held
-answer is waited for again but another refusal starts a new session.)
+including while the node waited for a held session. The first time the
+agent says a session the node's claim did not name held is held, the node
+records it held, acknowledged, before it waits (one that cannot write that
+fails, `retry_requested`, without waiting), so a run that crashes during
+the wait resumes the session as held.
 Unlike a native
 conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and

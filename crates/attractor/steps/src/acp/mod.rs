@@ -194,6 +194,14 @@ pub enum AcpError {
          it had said it still held ({waited_ms}ms after it first did)"
     )]
     HeldUnanswered { session: String, waited_ms: u64 },
+    /// The agent said the session to resume was still held, and the run's
+    /// stores could not write that before the node waited for it: the node
+    /// stops rather than wait on a session a restart would not know is held.
+    #[error(
+        "the agent said session `{session}` was still held, and that could not be recorded \
+         before waiting for it: {message}"
+    )]
+    HeldNotRecorded { session: String, message: String },
     /// The agent refused the session to resume for another reason once it
     /// had said the session was held, in this node or an earlier one. That
     /// is no sign the session was let go, so the node does not start a new
@@ -267,6 +275,9 @@ pub struct Client {
     /// Whether the agent said the session to resume was still held: from
     /// then on, opening fails rather than start a new session.
     held:         bool,
+    /// The record that the session is held, written and acknowledged the
+    /// first time the agent says so, before the client waits for it.
+    held_record:  Option<StepEvent>,
     /// The tokens the session's turns used, from the session usage
     /// extension.
     usage:        Usage,
@@ -332,6 +343,7 @@ impl Client {
             auth_methods: Vec::new(),
             tools: BTreeMap::new(),
             held: false,
+            held_record: None,
             usage: Usage::default(),
             cost: None,
             context: None,
@@ -899,6 +911,27 @@ impl Client {
                     self.held = true;
                     let since = *held_since.get_or_insert_with(Instant::now);
                     let session = session.to_owned();
+                    if let Some(record) = self.held_record.take() {
+                        let by = deadline.map_or(since + SESSION_HELD_WAIT, |deadline| {
+                            deadline.min(since + SESSION_HELD_WAIT)
+                        });
+                        let written = time::timeout_at(
+                            time::Instant::from_std(by),
+                            self.logs.send_acked(record),
+                        )
+                        .await;
+                        match written {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                let message = error.to_string();
+                                return Err(AcpError::HeldNotRecorded { session, message });
+                            }
+                            Err(_) => {
+                                let message = "not written within the node's timeout".into();
+                                return Err(AcpError::HeldNotRecorded { session, message });
+                            }
+                        }
+                    }
                     let waited_ms = millis_since(since);
                     match held_next(Instant::now(), since + SESSION_HELD_WAIT, deadline) {
                         HeldNext::Retry => {}
@@ -953,6 +986,14 @@ impl Client {
     /// it: opening never falls back to a new session.
     pub fn resuming_held(&mut self) {
         self.held = true;
+    }
+
+    /// `record` is written, and acknowledged durable, the first time the
+    /// agent says the session to resume is still held, before the client
+    /// waits for it: a run resumed after a crash during the wait then knows
+    /// the session is held.
+    pub fn recording_held(&mut self, record: StepEvent) {
+        self.held_record = Some(record);
     }
 
     /// One session-opening request. An `auth_required` answer authenticates
