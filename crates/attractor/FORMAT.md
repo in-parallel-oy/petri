@@ -618,27 +618,46 @@ else the graph's `default_thread`, else the node's first class, else the
 previous node's id. `thread_id` on a node or edge without effective `full`
 fidelity is `attractor.thread_id_requires_fidelity_full` at load. The first
 node of a parallel branch has no thread and an explicit `full` reads as
-`summary:high` (Fabro's branch rule); a node whose thread's conversation was
-discarded (its predecessor on the thread failed, or the run resumed) also
-reads `full` as `summary:high`, once, and starts the thread again. This is
-Fabro's own rule for a restart: its `AgentApiBackend` keeps full-fidelity
-sessions in an in-memory map per worker, so a resumed node runs from the
-`summary:high` preamble there too. Petri does not persist retained threads
-across `petri resume` for the same reason.
+`summary:high` (Fabro's branch rule), so a branch's first node never
+continues a thread. A thread does carry across a `loop_restart` and into a
+child invocation (a child workflow, or a later node of a parallel branch
+naming the thread): every execution and invocation of the run shares the
+run's sessions. A node whose thread's conversation was discarded (its
+predecessor on the thread failed, the run resumed and the conversation was
+native, or a node of the other backend used the thread since) reads `full`
+as `summary:high`, once, and starts the thread again. This is Fabro's own
+rule for a restart: its `AgentApiBackend` keeps full-fidelity sessions in an
+in-memory map per worker, so a resumed node runs from the `summary:high`
+preamble there too. Petri does not persist retained native threads across
+`petri resume` for the same reason; an ACP thread is restored from the log
+(below).
 
 Recovery identifies previously used threads from their recorded thread
 events, even when the interrupted stage was a command. The first successful
 agent on a lost thread retains its rebuilt conversation, so later agents on
-that thread return to `full` fidelity. A thread that was never used before
-the restart still starts fresh.
+that thread return to `full` fidelity. An execution's log shows only its own
+use of a thread, though. An execution that follows other work of the run (a
+`loop_restart` successor, or a child invocation's execution: a child
+workflow or a parallel branch) cannot see the threads that work used, so
+once a coordinator has recovered the run from storage (resumed it after it
+had declared an execution), such an execution reads a thread that neither
+the run's sessions in this process nor its own log has a record of as lost,
+one nobody had used included. What this process's sessions hold comes first
+and is continued. In the root's first execution, a thread that was never
+used before the restart still starts fresh; one that only a child invocation
+used before the crash does too, since the root's log does not show it.
 
 The native backend retains a successful node's conversation per thread for
-the run (`attractor_steps::sessions::SessionService`, one per invocation). A
-later node at effective `full` on the same thread resumes it from Pebble's
-export with its own event sink, question handler, tool hooks and metrics
-bound; a node that names another model than the retained conversation's warns
-and continues it on the retained route. A failed node discards its session,
-as Fabro does.
+the run (`attractor_steps::sessions::SessionService`, one per run, shared by
+every execution and invocation). A later node at effective `full` on the
+same thread resumes it from Pebble's export with its own event sink,
+question handler, tool hooks and metrics bound; a node that names another
+model than the retained conversation's warns and continues it on the
+retained route. A failed node discards its session, as Fabro does. A node
+continues only the conversation its own backend holds for the thread: a
+native export once an ACP node has used the thread, or an ACP session once a
+native node has, no longer has the latest turns, so the node reads `full` as
+`summary:high` instead, after a restart too.
 
 An ACP agent keeps its conversation itself, in the scope, so the thread
 keeps only the agent's root session id and the agent command (program and
@@ -649,23 +668,27 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`. Starting the agent (its spawn, with
-any layer the executor puts on it) and opening its session count against
-the timeout: a spawn not finished when it runs out, or an agent that has
-not answered an opening request (`initialize`, `session/resume`,
-`session/new`, an authentication) or still holds the session, fails the
-node as a turn that outlives the timeout does, the agent terminated if it
-started, and the first turn has what opening left of the timeout. A node running
+and never past the node's `timeout`. The thread's claim (below), starting
+the agent (its spawn, with any layer the executor puts on it) and opening
+its session count against the timeout: a claim not written, a spawn not
+finished when it runs out, or an agent that has not answered an opening
+request (`initialize`, `session/resume`, `session/new`, an authentication)
+or still holds the session, fails the node as a turn that outlives the
+timeout does, the agent terminated if it started; the first turn ends where
+the timeout does, and is not sent when nothing is left. A cancel stops any
+of these at once, and what the host delivers meanwhile (steering, an
+interrupt's text) follows the first prompt. A node running
 another command starts a new session and says so. It, and an agent that
 does not advertise resuming or refuses the session, gets a new session and
-reads `full` as `summary:high`, as for any lost conversation. A failed node
-loses the thread, however it fails: before its command is read, before its
-session opens, or in a turn. Each ACP node on a `full` thread records the
+reads `full` as `summary:high`, as for any lost conversation. A node that
+fails or is cancelled loses the thread, however it does: before its command
+is read, before its session opens, or in a turn. One whose turns complete
+keeps it, even when the stage it reports failed, as on the native backend. Each ACP node on a `full` thread records the
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
-`thread`, `agent`, `session`; `session` is `null` when the node failed, and
-`agent` too when its command could not be read). `agent` is the command's
-program and arguments as a JSON array of strings. A node records the loss
+`thread`, `agent`, `session`; `session` is `null` when the node lost the
+thread, and `agent` may be `null` then too). `agent` is the command's program and arguments as a JSON array of
+strings; a record whose `agent` is not an array is a lost thread. A node records the loss
 before it opens its session, and opens it only once the run's stores have
 written that record (a store that cannot write fails the node,
 `retry_requested`, before its agent starts); it records the session it
@@ -674,6 +697,9 @@ its log with the thread lost rather than resuming a conversation the node
 may already have moved. Unlike a native conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
+The thread is lost instead when that event is the re-run node's own (it
+kept the session and crashed before it finished, so the conversation
+already holds its turns), or when a native node used the thread after it.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.
 
 Each resolution is a `StepEvent::Custom` with `kind = "attractor.thread"`
@@ -1009,7 +1035,7 @@ stream sequence, session, parent session, and tool-call identifiers. Petri's
 secret masker applies before forwarding. These events use Petri's existing
 log pipeline. A successful node's session is retained in memory for the run
 by thread ("Fidelity and threads"); nothing is checkpointed, so a resumed run
-starts every thread again.
+starts every native thread again.
 
 Pebble puts no event on its stream that lists a session's tools, so the
 backend records the list itself, once per session, as `StepEvent::Custom`
@@ -1345,8 +1371,8 @@ started, Pebble shuts them down before it reports the failure, so a server
 launched in the environment does not outlive the node; the node reports the
 build's error as its own. A retained thread's next node names the same servers again, so
 Pebble starts its own and registers the same names, and the conversation's
-earlier tool calls stay valid; a resumed run starts every thread again
-anyway. Secrets in `env` and `headers` are resolved when the servers are
+earlier tool calls stay valid; a resumed run starts every native thread
+again anyway. Secrets in `env` and `headers` are resolved when the servers are
 named, through the run's `SecretProvider`, and never written down; the
 masker applies to every event. Sub-agents: Pebble registers MCP tools as
 inheritable by child sessions (readiness item 9d verifies that against the
@@ -1610,7 +1636,7 @@ resumes paused.
 directory alone, with the same session options as `petri run`. Finished
 nodes are not repeated; the node in flight at the crash starts again; a human
 gate that was waiting asks again and the resumed interviewer answers it. A
-retained agent thread is not restored (above). The command refuses a
+retained native thread is not restored; an ACP one is (above). The command refuses a
 finished run, a run another process holds, a paused run given no `--control`
 file, and a run directory that does not decode, at exit 2 before any work.
 

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, io};
 
-use driver::{ExecutionSlot, HookContext, ParentLink};
+use driver::{ExecutionSlot, HookContext, ParentLink, RecoveredRun};
 use engine::{EngineExit, EngineStart, EntryPoint, Event, MiddlewareKey};
 use ir::{Graph, RunStatus, Value};
 use runtime::{RunAccess, RunRuntime};
@@ -213,6 +213,11 @@ pub struct Coordinator {
     /// Whether this coordinator continues a stored run: an observer that
     /// attaches then is handed the replayed state first.
     resumed:          bool,
+    /// Whether the stored run it continues had declared an execution, so an
+    /// earlier process may have run work this one holds nothing of in
+    /// memory. Every execution it drives that follows other work of the run
+    /// then carries [`RecoveredRun`].
+    recovered:        bool,
     #[cfg(test)]
     release_gate:     Option<Arc<tests::ReleaseGate>>,
 }
@@ -284,7 +289,8 @@ impl Coordinator {
                 return Err(error);
             }
         };
-        let coordinator = Self::assemble(store, resources, runtime, middleware, options, true);
+        let mut coordinator = Self::assemble(store, resources, runtime, middleware, options, true);
+        coordinator.recovered = !coordinator.store.state().executions.is_empty();
         coordinator.reconcile_leases().await;
         // A lease record reconciliation could not write ends the lifetime
         // before anything runs.
@@ -384,6 +390,7 @@ impl Coordinator {
             resources,
             gates: BTreeMap::new(),
             resumed,
+            recovered: false,
             #[cfg(test)]
             release_gate: None,
         }
@@ -1131,6 +1138,12 @@ impl Coordinator {
             .with_decision_resolver(pipeline.clone())
             .with_capability(client)
             .with_capability(identity);
+        // The root's first execution is the run's first work; any other
+        // follows work an earlier process may have run.
+        let follows_other_work = start.execution_index > 0 || invocation != InvocationId::ROOT;
+        if self.recovered && follows_other_work {
+            driver = driver.with_capability(RecoveredRun);
+        }
         let mut execution_slot = None;
         if let Some(slots) = self.attempt_slots(invocation) {
             let held = slot.map_or_else(ExecutionSlot::empty, ExecutionSlot::holding);

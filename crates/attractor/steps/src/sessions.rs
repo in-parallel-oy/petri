@@ -26,26 +26,67 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use pebble_coding_agent::CodingAgentExport;
-use runtime::driver::ResumeInfo;
+use runtime::driver::{RecoveredRun, ResumeInfo};
 use runtime::engine::Event;
+use serde_json::json;
 use steps::StepCtx;
 
 use crate::agent::{ACP_SESSION_EVENT, THREAD_EVENT};
 use crate::fallback::Plan;
 
 /// A resume loses the in-memory exports, including threads used by stages
-/// that already finished. Their thread events survive in the execution log.
+/// that already finished. Their thread events survive in the execution log,
+/// as do the sessions ACP nodes on the thread kept, which a native node
+/// cannot continue either. An execution that follows other work of a
+/// recovered run cannot see that work's threads, so for it every thread the
+/// run's sessions do not hold is lost; the caller consults this only then.
 pub(crate) fn lost_on_resume(ctx: &StepCtx, thread: &str) -> bool {
-    ctx.capability::<ResumeInfo>().is_some_and(|resume| {
-        resume.log.events().any(|event| {
-            matches!(event, Event::StepProgressRecorded {
-                ev: ir::StepEvent::Custom(value), ..
-            } if value["kind"] == THREAD_EVENT
-                && value["backend"] == "api"
-                && value["thread"].as_str() == Some(thread)
-                && (value["fidelity"] == "full" || value["fidelity_source"] == "resume"))
-        })
-    })
+    recovered(ctx)
+        || ctx
+            .capability::<ResumeInfo>()
+            .is_some_and(|resume| had_conversation_in_log(resume.log.events(), thread))
+}
+
+/// Whether the node's execution follows other work of a run recovered from
+/// storage (see [`RecoveredRun`]). Threads carry across a run's executions
+/// and invocations in memory, which an earlier process held; the
+/// execution's own log shows only its own use of them. Callers consult this
+/// only once the run's sessions have no record of the thread.
+fn recovered(ctx: &StepCtx) -> bool {
+    ctx.capability::<RecoveredRun>().is_some()
+}
+
+/// Whether any node on `thread` among `events` had a conversation on it.
+fn had_conversation_in_log<'a>(mut events: impl Iterator<Item = &'a Event>, thread: &str) -> bool {
+    events.any(|event| thread_record(event, thread).is_some())
+}
+
+/// What `event` says about `thread`'s conversation, if anything.
+enum ThreadRecord<'a> {
+    /// A native node had a conversation on the thread.
+    Native,
+    /// An ACP node's record of the session it left (`null` when lost).
+    Acp(&'a ir::Value),
+}
+
+fn thread_record<'a>(event: &'a Event, thread: &str) -> Option<ThreadRecord<'a>> {
+    let Event::StepProgressRecorded {
+        ev: ir::StepEvent::Custom(value),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    if value["thread"].as_str() != Some(thread) {
+        return None;
+    }
+    if value["kind"] == ACP_SESSION_EVENT {
+        return Some(ThreadRecord::Acp(value));
+    }
+    (value["kind"] == THREAD_EVENT
+        && value["backend"] == "api"
+        && (value["fidelity"] == "full" || value["fidelity_source"] == "resume"))
+        .then_some(ThreadRecord::Native)
 }
 
 /// An ACP thread's conversation: the agent's root session, which the agent
@@ -86,36 +127,51 @@ pub(crate) fn acp_thread(
             return AcpLookup::Lost;
         }
     }
-    ctx.capability::<ResumeInfo>()
+    let found = ctx
+        .capability::<ResumeInfo>()
         .map_or(AcpLookup::Unused, |resume| {
-            acp_thread_in_log(resume.log.events(), thread)
-        })
+            acp_thread_in_log(resume.log.events(), thread, &json!(ctx.firing))
+        });
+    match found {
+        AcpLookup::Unused if recovered(ctx) => AcpLookup::Lost,
+        found => found,
+    }
 }
 
-/// The last [`ACP_SESSION_EVENT`] for `thread` among `events`: a session
-/// with its agent is a conversation to resume, a `null` session one the
-/// thread lost.
-fn acp_thread_in_log<'a>(events: impl Iterator<Item = &'a Event>, thread: &str) -> AcpLookup {
-    events
-        .filter_map(|event| match event {
-            Event::StepProgressRecorded {
-                ev: ir::StepEvent::Custom(value),
-                ..
-            } if value["kind"] == ACP_SESSION_EVENT && value["thread"].as_str() == Some(thread) => {
-                Some(value)
-            }
-            _ => None,
-        })
+/// The thread's last record among `events`. An [`ACP_SESSION_EVENT`] with a
+/// session and its agent is a conversation to resume; a `null` session is
+/// one the thread lost. So is one this firing kept itself, before a crash
+/// re-dispatched it (the conversation already holds its turns), and so is a
+/// native node's conversation after it, which no ACP agent holds.
+fn acp_thread_in_log<'a>(
+    events: impl Iterator<Item = &'a Event>,
+    thread: &str,
+    firing: &ir::Value,
+) -> AcpLookup {
+    match events
+        .filter_map(|event| thread_record(event, thread))
         .last()
-        .map_or(AcpLookup::Unused, |value| {
-            match (value["session"].as_str(), value["agent"].as_str()) {
-                (Some(session), Some(agent)) => AcpLookup::Kept(AcpThread {
-                    session: session.to_owned(),
-                    agent:   agent.to_owned(),
-                }),
-                _ => AcpLookup::Lost,
-            }
-        })
+    {
+        None => AcpLookup::Unused,
+        Some(ThreadRecord::Native) => AcpLookup::Lost,
+        Some(ThreadRecord::Acp(value)) if &value["firing"] == firing => AcpLookup::Lost,
+        Some(ThreadRecord::Acp(value)) => match (value["session"].as_str(), agent_of(value)) {
+            (Some(session), Some(agent)) => AcpLookup::Kept(AcpThread {
+                session: session.to_owned(),
+                agent,
+            }),
+            _ => AcpLookup::Lost,
+        },
+    }
+}
+
+/// The agent identity an [`ACP_SESSION_EVENT`] names: its program and
+/// arguments as a JSON array, compared in their compact JSON text.
+fn agent_of(value: &ir::Value) -> Option<String> {
+    match &value["agent"] {
+        agent @ ir::Value::Array(_) => Some(agent.to_string()),
+        _ => None,
+    }
 }
 
 /// One retained conversation.
@@ -145,6 +201,10 @@ pub struct SessionService {
     /// Threads whose conversation existed and was discarded: a later node on
     /// the thread degrades `full` to `summary:high`.
     lost:     Mutex<HashSet<String>>,
+    /// Threads that have had a conversation, on either backend. A node
+    /// continues only what its own backend holds for the thread; any other
+    /// history is lost to it.
+    used:     Mutex<HashSet<String>>,
 }
 
 impl SessionService {
@@ -162,16 +222,30 @@ impl SessionService {
             .remove(thread)
     }
 
-    /// Keep the session for the next node on this thread.
+    /// Keep the session for the next node on this thread. An ACP session
+    /// the thread held no longer has this node's turns.
     pub fn retain(&self, thread: &str, retained: Retained) {
         self.retained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(thread.to_owned(), retained);
+        self.acp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
+        self.settle(thread);
+    }
+
+    /// The thread has a conversation again.
+    fn settle(&self, thread: &str) {
         self.lost
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(thread.to_owned());
     }
 
     /// The thread's ACP conversation, which a later node running the same
@@ -184,22 +258,29 @@ impl SessionService {
             .cloned()
     }
 
-    /// Keep the ACP conversation for the next node on this thread.
+    /// Keep the ACP conversation for the next node on this thread. A native
+    /// export the thread held no longer has this node's turns.
     pub fn retain_acp(&self, thread: &str, kept: AcpThread) {
         self.acp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(thread.to_owned(), kept);
-        self.lost
+        self.retained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
+        self.settle(thread);
     }
 
     /// The thread's conversation was discarded (the node failed or was
-    /// cancelled).
+    /// cancelled), whichever backend held it: a native export no longer has
+    /// the failed node's turns either.
     pub fn mark_lost(&self, thread: &str) {
         self.acp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
+        self.retained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
@@ -209,12 +290,18 @@ impl SessionService {
             .insert(thread.to_owned());
     }
 
-    /// Whether the thread had a conversation that is gone.
+    /// Whether the thread had a conversation that is gone, or one that a
+    /// node finding nothing of its own backend's to continue cannot.
     pub fn lost(&self, thread: &str) -> bool {
         self.lost
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(thread)
+            || self
+                .used
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(thread)
     }
 
     /// How many nodes have used the thread so far.
@@ -254,16 +341,41 @@ mod tests {
         }
     }
 
-    fn acp_session(thread: &str, session: Option<&str>) -> Event {
+    fn acp_session_by(firing: u64, thread: &str, session: Option<&str>) -> Event {
         progress(json!({
             "kind": ACP_SESSION_EVENT,
             "node": "work",
-            "firing": 1,
+            "firing": firing,
             "attempt": 1,
             "thread": thread,
-            "agent": "codex-acp",
+            "agent": ["codex-acp"],
             "session": session,
         }))
+    }
+
+    fn acp_session(thread: &str, session: Option<&str>) -> Event {
+        acp_session_by(1, thread, session)
+    }
+
+    fn native(thread: &str) -> Event {
+        progress(json!({
+            "kind": THREAD_EVENT,
+            "backend": "api",
+            "thread": thread,
+            "fidelity": "full",
+        }))
+    }
+
+    /// The firing looking the thread up, which kept nothing itself.
+    fn later() -> ir::Value {
+        json!(9)
+    }
+
+    fn kept(session: &str) -> AcpLookup {
+        AcpLookup::Kept(AcpThread {
+            session: session.into(),
+            agent:   json!(["codex-acp"]).to_string(),
+        })
     }
 
     #[test]
@@ -275,14 +387,11 @@ mod tests {
             acp_session("session", Some("s-2")),
         ];
         assert_eq!(
-            acp_thread_in_log(events.iter(), "session"),
-            AcpLookup::Kept(AcpThread {
-                session: "s-2".into(),
-                agent:   "codex-acp".into(),
-            })
+            acp_thread_in_log(events.iter(), "session", &later()),
+            kept("s-2")
         );
         assert_eq!(
-            acp_thread_in_log(events.iter(), "unused"),
+            acp_thread_in_log(events.iter(), "unused", &later()),
             AcpLookup::Unused
         );
     }
@@ -293,25 +402,101 @@ mod tests {
             acp_session("session", Some("s-1")),
             acp_session("session", None),
         ];
-        assert_eq!(acp_thread_in_log(events.iter(), "session"), AcpLookup::Lost);
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &later()),
+            AcpLookup::Lost
+        );
+    }
+
+    #[test]
+    fn a_firing_rerun_after_keeping_its_session_finds_the_thread_lost() {
+        let events = [
+            acp_session_by(1, "session", Some("s-1")),
+            acp_session_by(2, "session", Some("s-1")),
+        ];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &json!(2)),
+            AcpLookup::Lost
+        );
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &json!(3)),
+            kept("s-1")
+        );
+    }
+
+    #[test]
+    fn a_native_conversation_after_the_acp_session_loses_it_after_a_restart() {
+        let events = [acp_session("session", Some("s-1")), native("session")];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &later()),
+            AcpLookup::Lost
+        );
+        let events = [native("session")];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &later()),
+            AcpLookup::Lost
+        );
+        let events = [native("session"), acp_session("session", Some("s-1"))];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &later()),
+            kept("s-1")
+        );
+    }
+
+    #[test]
+    fn an_acp_conversation_is_one_a_restarted_native_node_cannot_continue() {
+        let events = [acp_session("session", Some("s-1"))];
+        assert!(had_conversation_in_log(events.iter(), "session"));
+        assert!(!had_conversation_in_log(events.iter(), "other"));
+    }
+
+    #[test]
+    fn an_agent_not_named_as_an_array_is_not_resumed() {
+        let events = [progress(json!({
+            "kind": ACP_SESSION_EVENT,
+            "firing": 1,
+            "thread": "session",
+            "agent": "codex-acp",
+            "session": "s-1",
+        }))];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &later()),
+            AcpLookup::Lost
+        );
     }
 
     #[test]
     fn a_failed_node_forgets_the_acp_session_and_a_later_success_keeps_one() {
         let sessions = SessionService::new();
-        let kept = AcpThread {
+        let first = AcpThread {
             session: "s-1".into(),
             agent:   "codex-acp".into(),
         };
-        sessions.retain_acp("t", kept.clone());
-        assert_eq!(sessions.acp("t"), Some(kept));
+        sessions.retain_acp("t", first.clone());
+        assert_eq!(sessions.acp("t"), Some(first));
         sessions.mark_lost("t");
         assert_eq!(sessions.acp("t"), None);
         assert!(sessions.lost("t"));
-        sessions.retain_acp("t", AcpThread {
+        let second = AcpThread {
             session: "s-2".into(),
             agent:   "codex-acp".into(),
+        };
+        sessions.retain_acp("t", second.clone());
+        assert_eq!(sessions.acp("t"), Some(second));
+    }
+
+    /// A native node finds nothing of its own to continue once an ACP node
+    /// used the thread, even after a native node on it failed.
+    #[test]
+    fn an_acp_success_leaves_a_native_node_nothing_to_continue() {
+        let sessions = SessionService::new();
+        sessions.mark_lost("t");
+        sessions.retain_acp("t", AcpThread {
+            session: "s-1".into(),
+            agent:   "codex-acp".into(),
         });
-        assert!(!sessions.lost("t"));
+        assert!(sessions.take("t").is_none());
+        assert!(sessions.lost("t"), "a native node degrades");
+        assert!(!sessions.lost("unused"));
     }
 }

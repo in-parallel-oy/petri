@@ -26,9 +26,9 @@ pub use lifecycle::{ExecutionHooks, HookContext, ParentLink};
 pub use observe::{EventObserver, ObserveError, RecordingClock, recorded_now};
 pub use run::{
     CANCEL_FORCED, CANCELLED_BEFORE_RESUME, CONTROL_CHANNEL_CAPACITY, DEFAULT_CLEANUP_GRACE,
-    DeliverDisposition, Driver, ExecutionReport, ExecutionSlot, KILLED_BEFORE_RESUME, ResumeError,
-    ResumeInfo, RunConfig, RunGuard, RunHandle, SandboxAssignment, ScopeLease, ScopeLeaseAllocator,
-    ScopeLeases,
+    DeliverDisposition, Driver, ExecutionReport, ExecutionSlot, KILLED_BEFORE_RESUME, RecoveredRun,
+    ResumeError, ResumeInfo, RunConfig, RunGuard, RunHandle, SandboxAssignment, ScopeLease,
+    ScopeLeaseAllocator, ScopeLeases,
 };
 pub use sink::{StepLogDir, StepLogStore};
 pub use view::{BRANCH_ROLE_META, BranchMap, BranchRef, BranchRole, FiringView};
