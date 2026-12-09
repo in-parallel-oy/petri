@@ -696,10 +696,11 @@ does not advertise resuming or refuses the session, before it has ever said
 the session is held, gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A node that
 fails or is cancelled loses the thread, however it does: before its command
-is read, before its session opens, or in a turn; the one exception is a
+is read, before its session opens, or in a turn; the exceptions are a
 node that fails, any way but a cancel, before it opens a session the agent
-said was held (above), even before its command is read: it never touched
-the session, so the thread keeps it, still held. One whose turns complete
+said was held (above), even before its command is read, and one that
+resumed its session but cannot record it opened (below): neither prompted
+the session, so the thread keeps it, held in the first case. One whose turns complete
 keeps it, even when the stage it reports failed, as on the native backend. Each ACP node on a `full` thread records the
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
@@ -721,7 +722,11 @@ its turns are done. A run that crashes mid-node so resumes from its log
 with the thread lost once the node may have prompted its session, and
 with the session still on the thread, as held if its record says so,
 before then,
-including while the node waited for a held session. Unlike a native
+including while the node waited for a held session. (A session the agent
+first says is held while the node opens it is recorded held only when the
+node gives up on it; a crash before that resumes it as kept, so a held
+answer is waited for again but another refusal starts a new session.)
+Unlike a native
 conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.

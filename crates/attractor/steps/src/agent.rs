@@ -1042,9 +1042,7 @@ fn untouched_session_event(
     let mut event = acp_session_event(firing, attempt, node, thread, Some(agent), Some(session));
     if let ir::StepEvent::Custom(value) = &mut event {
         value["untouched"] = json!(true);
-        if held {
-            value["held"] = json!(true);
-        }
+        value["held"] = json!(held);
     }
     event
 }

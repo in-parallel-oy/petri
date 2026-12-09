@@ -1958,7 +1958,10 @@ async fn a_node_resuming_a_held_session_ends_on_time_when_the_agent_never_answer
 #[tokio::test]
 async fn an_opened_session_not_recorded_stays_on_the_thread() {
     let dir = RunDir::new("acp-thread-opened-refused");
-    let graph = held_graph(&dir);
+    let mut graph = held_graph(&dir);
+    let prompted = dir.path().join("c-prompt.txt");
+    node_config(&mut graph, "c")["acp"]["config"]["env"]["ACP_PROMPT_RECORD"] =
+        json!(prompted.to_str().expect("utf-8"));
     let report = runtime(&dir, MapSecrets::empty())
         .observe(Arc::new(RefusingClaimOf {
             node:   "c",
@@ -1980,8 +1983,50 @@ async fn an_opened_session_not_recorded_stays_on_the_thread() {
             .is_some_and(|reason| reason.contains("could not be recorded as opened")),
         "{output}"
     );
+    assert!(!prompted.exists(), "c prompted its session");
     assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
     assert_eq!(session_of_turn(&report, "d"), session_of_turn(&report, "a"));
+}
+
+/// A run that crashes once a node has recorded its resumed session opened
+/// does not resume it: the node may already have prompted it.
+#[tokio::test]
+async fn a_crash_after_the_session_is_recorded_opened_loses_the_thread() {
+    let dir = RunDir::new("acp-thread-opened-crash");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    let first = session_of_turn(&report, "a");
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread.acp_session"
+                && value["node"] == "b"
+                && value["session"].is_null())
+        })
+        .expect("b records its session opened");
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    fs::remove_file(&resumed).expect("the first run's b resumed");
+    let (driver, _) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    let report = driver.run().await;
+    assert_eq!(report.status, RunStatus::Success);
+    assert!(
+        !resumed.exists(),
+        "the re-run b must not resume a's session"
+    );
+    assert_ne!(session_of_turn(&report, "b"), first);
 }
 
 /// A run that crashes while a node waits for a held session, before the

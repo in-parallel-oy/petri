@@ -43,6 +43,7 @@
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
 #   ACP_INITIALIZE_PARAMS   the `initialize` params, as JSON
+#   ACP_PROMPT_RECORD       the session of a `session/prompt`
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
 import json
 import os
@@ -317,6 +318,7 @@ for line in sys.stdin:
         session_id = params["sessionId"]
         respond(message, {})
     elif method == "session/prompt":
+        record("ACP_PROMPT_RECORD", str(message.get("params", {}).get("sessionId")))
         if mode == "tools":
             tools_turn(message)
         elif mode == "subagents":
