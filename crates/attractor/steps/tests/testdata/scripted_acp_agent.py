@@ -31,6 +31,8 @@
 # ACP_RESUME_HELD=<n> refuses the first n `session/resume` requests as
 # codex-acp does while its app-server still holds the session
 # (`data.reason` `thread_active_writer`).
+# ACP_SILENT_ON=<method> never answers requests for that method, as an agent
+# that hangs would.
 #
 # Records, each written when the variable is set:
 #   ACP_RESUME_PARAMS       the `session/resume` params, as JSON
@@ -237,6 +239,8 @@ resume_held = 0
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
+    if method is not None and method == os.environ.get("ACP_SILENT_ON"):
+        continue
     if method == "initialize":
         record("ACP_INITIALIZE_PARAMS", json.dumps(message.get("params", {}), separators=(",", ":")))
         result = {"protocolVersion": 1, "agentCapabilities": {}}

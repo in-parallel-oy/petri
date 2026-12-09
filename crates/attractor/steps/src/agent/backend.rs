@@ -12,7 +12,7 @@ use serde::Deserialize;
 use smol_str::SmolStr;
 use steps::{SECRET_UNAVAILABLE_CLASS, StepCtx};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{self, timeout, timeout_at};
 
 use super::AgentConfig;
 use crate::acp::{AcpError, AcpHooks, Client, Opened, Stage};
@@ -175,6 +175,13 @@ impl Session {
                     scope:   ctx.scope,
                     masker:  ctx.secrets.masker(),
                 };
+                // The node's timeout starts here: starting the agent and
+                // opening its session (a held session waited for, above all)
+                // count against it.
+                let opening = Instant::now();
+                let deadline = config
+                    .timeout_ms
+                    .map(|ms| opening + Duration::from_millis(ms));
                 let mut client = Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage)
                     .await
                     .map_err(|e| AgentError::failed("spawn_failed", e.to_string()))?;
@@ -207,16 +214,20 @@ impl Session {
                     client.with_hooks(Arc::new(hooks)).await;
                 }
                 let subagents = command.is_codex_acp();
-                // The node's timeout starts here: opening the session (a
-                // held session waited for, above all) counts against it.
-                let opening = Instant::now();
-                let deadline = config
-                    .timeout_ms
-                    .map(|ms| opening + Duration::from_millis(ms));
-                if let Err(error) = client
-                    .open_session(ctx.env.workspace_path(), subagents, acp_resume, deadline)
-                    .await
-                {
+                // Every opening request (`initialize`, `session/resume`,
+                // `session/new`, an authentication) waits within the
+                // timeout: an agent that never answers one is terminated.
+                let open =
+                    client.open_session(ctx.env.workspace_path(), subagents, acp_resume, deadline);
+                let opened = match (deadline, config.timeout_ms) {
+                    (Some(deadline), Some(ms)) => {
+                        timeout_at(time::Instant::from_std(deadline), open)
+                            .await
+                            .unwrap_or(Err(AcpError::OpeningTimedOut(ms)))
+                    }
+                    _ => open.await,
+                };
+                if let Err(error) = opened {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());
                 }
