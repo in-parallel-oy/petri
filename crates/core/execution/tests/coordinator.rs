@@ -1315,10 +1315,10 @@ impl Step for RecoveryProbe {
     }
 }
 
-/// A coordinator that continues a stored run marks every execution it
-/// drives as recovered: here a `loop_restart` successor declared before the
-/// crash and started afresh after it. A fresh run's executions carry no
-/// mark.
+/// A coordinator that continues a stored run marks each execution it drives
+/// that follows other work of the run as recovered: here a `loop_restart`
+/// successor declared before the crash and started afresh after it. A fresh
+/// run's executions carry no mark.
 #[tokio::test]
 async fn a_resumed_coordinator_marks_the_executions_it_drives_as_recovered() {
     let directory = RunDir::new("coordinator-recovered-successor");

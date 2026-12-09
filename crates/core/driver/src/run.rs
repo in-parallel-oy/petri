@@ -270,15 +270,15 @@ pub enum ResumeError {
     Replay(#[from] ReplayMismatch),
 }
 
-/// An execution-local step capability marking an execution that follows
-/// other work of its run (an earlier execution of its invocation, or the
-/// parent of a child invocation) in a run a host recovered from storage
-/// after an earlier process had started it. That work may have run in the
+/// An execution-local step capability marking an execution that follows other
+/// work of its run (an earlier execution of its invocation, or the parent of a
+/// child invocation) in a run a host recovered from storage after an earlier
+/// process had declared an execution of it. That work may have run in the
 /// earlier process, and this execution's log does not show it, so a service
 /// that lives in memory for the run may lack what it built; what the service
-/// holds was built in this process and is current. A host continuing a
-/// stored run supplies it to each such execution it drives, a fresh one as
-/// much as a resumed one.
+/// holds was built in this process and is current. A host continuing a stored
+/// run supplies it to each such execution it drives, a fresh one as much as a
+/// resumed one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveredRun;
 
