@@ -37,7 +37,7 @@ use frontend_attractor::kinds::{
 };
 use frontend_attractor::mcps::McpServer;
 use frontend_attractor::subagents::SubagentConfig;
-use ir::{Attempt, FiringId, LogStream, Metrics, Outcome, StepKindId, Value};
+use ir::{Attempt, FiringId, LogStream, Metrics, Outcome, Status, StepKindId, Value};
 use pebble_coding_agent::ShutdownReason;
 use serde::Deserialize;
 use serde_json::json;
@@ -314,7 +314,18 @@ impl Step for AgentStep {
             && !recorded
         {
             let sessions = ctx.capability::<SessionService>();
-            keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
+            // A node that failed before it claimed the thread (a bad config,
+            // a command that does not parse) never touched a session the
+            // agent said it still held: the thread keeps it. A cancel still
+            // loses it.
+            let held = !matches!(outcome.status, Status::Cancelled)
+                && matches!(
+                    sessions::acp_thread(&ctx, sessions.as_deref(), &thread),
+                    AcpLookup::Held(_)
+                );
+            if !held {
+                keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
+            }
         }
         outcome
     }
@@ -561,6 +572,8 @@ impl AgentStep {
                 };
                 keep_untouched_acp_thread(ctx, sessions.as_deref(), &config.node, thread, kept)
                     .await;
+                // The thread's record is the kept session, not a loss.
+                *recorded = true;
             }
             match claimed {
                 None => return Outcome::cancelled(),
