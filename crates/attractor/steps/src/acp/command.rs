@@ -93,13 +93,17 @@ impl AgentCommand {
     }
 
     /// The agent the command launches: its program and arguments, without
-    /// the environment. A thread's conversation is resumed only by the same
-    /// agent.
+    /// the environment, as a JSON array, so that words containing spaces
+    /// stay apart from separate words. A thread's conversation is resumed
+    /// only by the same agent.
     pub fn identity(&self) -> String {
-        iter::once(self.program.as_str())
-            .chain(self.args.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(" ")
+        Value::Array(
+            iter::once(&self.program)
+                .chain(&self.args)
+                .map(|word| Value::String(word.clone()))
+                .collect(),
+        )
+        .to_string()
     }
 
     /// Whether the command launches codex-acp (by path, or as an npm
@@ -176,6 +180,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn an_identity_keeps_each_word_apart() {
+        let command = |program: &str, args: &[&str]| AgentCommand {
+            program: program.into(),
+            args:    args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env:     BTreeMap::new(),
+        };
+        let one = command("python3", &["/tmp/agent one.py"]);
+        let two = command("python3", &["/tmp/agent", "one.py"]);
+        assert_ne!(one.identity(), two.identity());
+        assert_eq!(one.identity(), r#"["python3","/tmp/agent one.py"]"#);
+        assert_eq!(
+            one.identity(),
+            command("python3", &["/tmp/agent one.py"]).identity()
+        );
+    }
 
     #[test]
     fn command_lines_split_like_a_shell() {

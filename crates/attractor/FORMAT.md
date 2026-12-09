@@ -652,10 +652,13 @@ that held it exits) is asked for again every 2 seconds for up to a minute. A nod
 another command starts a new session and says so. An agent that does not
 advertise resuming, or refuses the session, gets a new session and the node
 reads `full` as `summary:high`, as for any lost conversation. A failed node
-loses the thread. Each ACP node on a `full` thread records the session it
-leaves as a `StepEvent::Custom` with `kind = "attractor.thread.acp_session"`
-(`node`, `firing`, `attempt`, `thread`, `agent`, `session`; `session` is
-`null` when the node failed). Unlike a native conversation, an ACP one
+loses the thread, however it fails: before its command is read, before its
+session opens, or in a turn. Each ACP node on a `full` thread records the
+session it leaves as a `StepEvent::Custom` with
+`kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
+`thread`, `agent`, `session`; `session` is `null` when the node failed, and
+`agent` too when its command could not be read). `agent` is the command's
+program and arguments as a JSON array of strings. Unlike a native conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.
