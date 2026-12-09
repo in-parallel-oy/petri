@@ -305,10 +305,10 @@ impl Step for AgentStep {
             .filter(|resolved| resolved.fidelity == Fidelity::Full)
             .and_then(|resolved| resolved.thread);
         let node = config.node.clone();
-        let mut kept = false;
-        let outcome = self.stage(config, &mut ctx, &mut kept).await;
+        let mut recorded = false;
+        let outcome = self.stage(config, &mut ctx, &mut recorded).await;
         if let Some(thread) = acp_thread
-            && !kept
+            && !recorded
         {
             let sessions = ctx.capability::<SessionService>();
             keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
@@ -318,9 +318,15 @@ impl Step for AgentStep {
 }
 
 impl AgentStep {
-    /// The stage itself. `kept` is set once an ACP node on a `full` thread
-    /// has kept its session for the thread.
-    async fn stage(&self, mut config: AgentConfig, ctx: &mut StepCtx, kept: &mut bool) -> Outcome {
+    /// The stage itself. `recorded` is set once an ACP node on a `full`
+    /// thread has recorded what it leaves the thread: the loss it records
+    /// before touching the session, then the session it keeps.
+    async fn stage(
+        &self,
+        mut config: AgentConfig,
+        ctx: &mut StepCtx,
+        recorded: &mut bool,
+    ) -> Outcome {
         if let Some(store) = ctx.capability::<OutputStore>() {
             blobs::restore_fabro_view(&mut config.kv, &mut config.nodes, store.0.as_ref()).await;
         }
@@ -488,6 +494,25 @@ impl AgentStep {
                 (plan.clone(), Resume::Fresh(plan))
             }
         };
+        // Before the node touches the session, the thread is recorded as
+        // lost: a run that crashes from here on, and resumes from its log,
+        // must not resume a conversation this node may already have moved.
+        // The node records the session it keeps once its turns are done.
+        if config.backend == AgentBackend::Acp
+            && retain_thread
+            && let Some(thread) = &resolved.thread
+        {
+            keep_acp_thread(
+                ctx,
+                sessions.as_deref(),
+                &config.node,
+                thread,
+                acp_agent.as_deref(),
+                None,
+            )
+            .await;
+            *recorded = true;
+        }
         let open = Box::pin(Session::open(&config, ctx, resume, acp_resume.as_deref()));
         let opened = open.await;
         if config.backend == AgentBackend::Acp {
@@ -566,7 +591,6 @@ impl AgentStep {
                 Some(session),
             )
             .await;
-            *kept = true;
         }
         let shutdown = session.shutdown(reason, ctx.env.grace()).await;
         let result = match result {
@@ -624,7 +648,8 @@ async fn record_thread(ctx: &StepCtx, config: &AgentConfig, resolved: &Resolved,
 }
 
 /// Record the conversation an ACP node leaves on a `full` thread: `kept`
-/// is the session a later node may resume, `None` the thread's loss.
+/// is the session a later node may resume, `None` the thread's loss (also
+/// recorded before the node touches its session, so a crash loses it).
 /// `agent` is `None` when the node's command never parsed. The run's
 /// record serves later nodes; the [`ACP_SESSION_EVENT`] serves a restarted
 /// run.
