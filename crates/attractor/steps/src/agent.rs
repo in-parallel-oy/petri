@@ -311,34 +311,39 @@ impl Step for AgentStep {
         let agent = config.command().ok().map(|command| command.identity());
         let node = config.node.clone();
         let mut recorded = false;
-        let outcome = self.stage(config, &mut ctx, &mut recorded).await;
+        let mut took = None;
+        let outcome = self.stage(config, &mut ctx, &mut recorded, &mut took).await;
         if let Some(thread) = acp_thread
             && !recorded
         {
             let sessions = ctx.capability::<SessionService>();
-            // A node that failed before it claimed the thread (a bad config,
-            // a command that does not parse) never touched a session the
+            // A node that failed before it took the thread (a bad config, a
+            // command that does not parse) never touched a session the
             // agent said it still held: the thread keeps it, unless the node
-            // runs another agent, whose node loses the thread as it would
-            // at its claim. A cancel still loses it. Whether the thread
-            // holds such a session is read and acted on in one step, so a
-            // session another node keeps held meanwhile is not lost.
-            let lost = if matches!(outcome.status, Status::Cancelled) {
-                if let Some(sessions) = &sessions {
-                    sessions.mark_lost(&thread);
-                }
-                true
-            } else {
-                sessions::lose_acp_thread_unless_held(
-                    &ctx,
-                    sessions.as_deref(),
-                    &thread,
-                    agent.as_deref(),
-                )
+            // runs another agent, whose node loses the thread as it would at
+            // its take. A cancel then still loses it. Once the node took the
+            // thread, a held session the thread holds is one another node
+            // kept since, which this node never saw: the thread keeps it.
+            // Whether to lose the thread is read and acted on in one step,
+            // so a session another node keeps meanwhile is not lost on a
+            // stale reading.
+            let cancelled = matches!(outcome.status, Status::Cancelled);
+            let spare = |found: &AcpLookup| match took {
+                None if cancelled => false,
+                None => sessions::held_for(found, agent.as_deref()),
+                Some(_) => sessions::held_for(found, None),
             };
-            if lost {
-                let event = acp_session_event(ctx.firing, ctx.attempt, &node, &thread, None, None);
-                let _ = ctx.logs.send(event).await;
+            // The loss is recorded when the node took the thread's session
+            // (its take recorded nothing), or the thread held one until now;
+            // a thread already lost was recorded so by whoever lost it, and
+            // may be another node's, taken and claimed in the log since.
+            match sessions::lose_acp_thread(&ctx, sessions.as_deref(), &thread, spare) {
+                Some(held_one) if held_one || took == Some(Took::Session) => {
+                    let event =
+                        acp_session_event(ctx.firing, ctx.attempt, &node, &thread, None, None);
+                    let _ = ctx.logs.send(event).await;
+                }
+                _ => {}
             }
         }
         outcome
@@ -355,6 +360,7 @@ impl AgentStep {
         mut config: AgentConfig,
         ctx: &mut StepCtx,
         recorded: &mut bool,
+        took: &mut Option<Took>,
     ) -> Outcome {
         if let Some(store) = ctx.capability::<OutputStore>() {
             blobs::restore_fabro_view(&mut config.kv, &mut config.nodes, store.0.as_ref()).await;
@@ -399,6 +405,8 @@ impl AgentStep {
         // its successful export so only the first node needs the fallback.
         let retain_thread = resolved.fidelity == Fidelity::Full;
         let mut retained: Option<Retained> = None;
+        // How many nodes had used the retained thread, taken with it.
+        let mut thread_uses = 0;
         // A native node's fallback plan: its route, then the configured
         // chain for that model. An ACP node has no plan (the command owns
         // its model).
@@ -444,6 +452,7 @@ impl AgentStep {
             && let Some(thread) = resolved.thread.clone()
         {
             retained = sessions.as_ref().and_then(|s| s.take(&thread));
+            thread_uses = retained.as_ref().map_or(0, |kept| kept.uses);
             match &retained {
                 Some(kept) if requested_selector != kept.selector => {
                     ctx.log(
@@ -497,7 +506,13 @@ impl AgentStep {
         {
             // Taken, not only read: a node on the thread in a parallel
             // branch then finds it lost rather than resume the same session.
-            match sessions::take_acp_thread(ctx, sessions.as_deref(), &thread) {
+            let taken = sessions::take_acp_thread(ctx, sessions.as_deref(), &thread);
+            *took = Some(if taken == AcpLookup::Lost {
+                Took::Lost
+            } else {
+                Took::Session
+            });
+            match taken {
                 AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
                 AcpLookup::Held(kept) if &kept.agent == agent => {
                     acp_held = true;
@@ -578,9 +593,7 @@ impl AgentStep {
             && retain_thread
             && let Some(thread) = &resolved.thread
         {
-            if let Some(sessions) = &sessions {
-                sessions.mark_lost(thread);
-            }
+            // The take already lost the thread in the run's sessions.
             let claim = claim_acp_thread(
                 &ctx.logs,
                 ctx.firing,
@@ -832,7 +845,7 @@ impl AgentStep {
         {
             match (&result, session.export()) {
                 (Ok(_), Some(export)) => {
-                    let uses = sessions.uses(thread) + 1;
+                    let uses = thread_uses + 1;
                     sessions.retain(thread, Retained {
                         export,
                         node: config.node.clone(),
@@ -1053,6 +1066,16 @@ async fn claim_acp_thread(
         _ => acp_session_event(firing, attempt, node, thread, agent, None),
     };
     logs.send_acked(event).await
+}
+
+/// What an ACP node's take of its thread found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+    /// The thread was already lost, or another node held it taken.
+    Lost,
+    /// A session to resume, or a thread nobody had used: the node's take
+    /// lost it in the run's sessions and recorded nothing.
+    Session,
 }
 
 /// An [`ACP_SESSION_EVENT`] for `session`, which the node has not prompted

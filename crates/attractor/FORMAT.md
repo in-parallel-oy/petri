@@ -707,7 +707,12 @@ lost in the same step, as a native node takes its retained conversation:
 another node naming the thread at the same time (in a child invocation
 running in parallel) finds it lost and starts its own session from a
 summary, rather than resume the same session alongside it, and the thread
-holds whichever session the last of them leaves. Each ACP node on a `full` thread records the
+holds whichever session the last of them leaves. A node that took the
+thread and fails before recording what it leaves it keeps a session another
+node left held on the thread since, whatever agent it runs: it never saw
+it; it records the loss only when it took a session or the thread held one
+until then, since a thread already lost may be another node's, taken and
+claimed since. Each ACP node on a `full` thread records the
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the

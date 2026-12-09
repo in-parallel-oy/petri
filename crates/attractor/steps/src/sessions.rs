@@ -129,28 +129,27 @@ pub(crate) fn acp_thread(
     }
 }
 
-/// Lose the thread for a node that failed before it took it, unless the
-/// thread holds a session the agent said it still held, for `agent` (any,
-/// when the node's agent is unknown): the node never touched that session,
-/// so the thread keeps it. Decided and done in one step, so a session
-/// another node keeps held meanwhile is never lost on a stale reading.
-/// `true` when the thread was lost.
-pub(crate) fn lose_acp_thread_unless_held(
+/// Lose the thread for a node that failed without recording what it leaves
+/// it, unless `spare` says to keep what the thread holds (a session the
+/// agent said it still held, which the node never touched). Decided and
+/// done in one step, so a session another node keeps meanwhile is never
+/// lost on a stale reading. `None` when the thread was spared; otherwise
+/// whether it held anything but a loss before.
+pub(crate) fn lose_acp_thread(
     ctx: &StepCtx,
     sessions: Option<&SessionService>,
     thread: &str,
-    agent: Option<&str>,
-) -> bool {
-    match sessions {
-        Some(sessions) => {
-            sessions.lose_unless_held(thread, agent, || acp_thread_from_log(ctx, thread))
-        }
-        None => !held_for(&acp_thread(ctx, None, thread), agent),
+    spare: impl FnOnce(&AcpLookup) -> bool,
+) -> Option<bool> {
+    if let Some(sessions) = sessions {
+        return sessions.lose_acp(thread, spare, || acp_thread_from_log(ctx, thread));
     }
+    let found = acp_thread(ctx, None, thread);
+    (!spare(&found)).then_some(found != AcpLookup::Lost)
 }
 
 /// Whether `found` is a held session for `agent` (any, when unknown).
-fn held_for(found: &AcpLookup, agent: Option<&str>) -> bool {
+pub(crate) fn held_for(found: &AcpLookup, agent: Option<&str>) -> bool {
     matches!(found, AcpLookup::Held(kept) if agent.is_none_or(|agent| agent == kept.agent))
 }
 
@@ -317,15 +316,18 @@ impl SessionService {
     }
 
     /// The thread has a conversation again.
+    /// `used` is set before `lost` is cleared: a native node reading
+    /// [`SessionService::lost`] meanwhile finds the thread lost, as it was
+    /// before and is after, never neither.
     fn settle(&self, thread: &str) {
-        self.lost
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(thread);
         self.used
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(thread.to_owned());
+        self.lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(thread);
     }
 
     /// The thread's ACP conversation, which a later node running the same
@@ -369,22 +371,22 @@ impl SessionService {
         self.acp_lookup(thread)
     }
 
-    /// Lose the thread unless it holds a session the agent said it still
-    /// held, for `agent` (any, when unknown), deciding and losing in one
-    /// step. `true` when the thread was lost.
-    pub(crate) fn lose_unless_held(
+    /// Lose the thread unless `spare` keeps what it holds, deciding and
+    /// losing in one step. `None` when spared; otherwise whether the thread
+    /// held anything but a loss before.
+    pub(crate) fn lose_acp(
         &self,
         thread: &str,
-        agent: Option<&str>,
+        spare: impl FnOnce(&AcpLookup) -> bool,
         in_log: impl FnOnce() -> AcpLookup,
-    ) -> bool {
+    ) -> Option<bool> {
         let _taking = self.taking();
         let found = self.acp_lookup(thread).unwrap_or_else(in_log);
-        if held_for(&found, agent) {
-            return false;
+        if spare(&found) {
+            return None;
         }
         self.lose(thread);
-        true
+        Some(found != AcpLookup::Lost)
     }
 
     /// Every change to what a thread holds, and every take, runs under this
@@ -729,7 +731,11 @@ mod tests {
                 for _ in 0..4 {
                     scope.spawn(|| {
                         start.wait();
-                        sessions.lose_unless_held("t", Some(&agent), || AcpLookup::Unused)
+                        sessions.lose_acp(
+                            "t",
+                            |found| held_for(found, Some(&agent)),
+                            || AcpLookup::Unused,
+                        )
                     });
                 }
             });
@@ -747,6 +753,43 @@ mod tests {
             fresh.take_acp("u", || AcpLookup::Kept(session.clone())),
             AcpLookup::Lost
         );
+    }
+
+    #[test]
+    fn losing_an_acp_thread_spares_a_held_session_and_says_what_it_lost() {
+        let sessions = SessionService::new();
+        let kept = AcpThread {
+            session: "s-1".into(),
+            agent:   json!(["codex-acp"]).to_string(),
+        };
+        let other = Some(r#"["other"]"#);
+        // A thread already lost: lost again, with nothing new to record.
+        sessions.mark_lost("t");
+        assert_eq!(
+            sessions.lose_acp("t", |_| false, || AcpLookup::Unused),
+            Some(false)
+        );
+        // A held session another node kept: a node that took the thread
+        // first spares it whatever agent it runs; one that had not taken it
+        // spares it only for the same agent.
+        sessions.retain_held_acp("t", kept.clone());
+        assert_eq!(
+            sessions.lose_acp("t", |found| held_for(found, None), || AcpLookup::Unused),
+            None
+        );
+        assert!(sessions.held("t"));
+        assert_eq!(
+            sessions.lose_acp("t", |found| held_for(found, other), || AcpLookup::Unused),
+            Some(true)
+        );
+        assert_eq!(sessions.acp("t"), None);
+        // A kept session is not spared, and its loss is new.
+        sessions.retain_acp("t", kept);
+        assert_eq!(
+            sessions.lose_acp("t", |found| held_for(found, None), || AcpLookup::Unused),
+            Some(true)
+        );
+        assert!(sessions.lost("t"));
     }
 
     #[test]
