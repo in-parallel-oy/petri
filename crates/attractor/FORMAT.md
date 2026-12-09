@@ -655,8 +655,8 @@ opening request (`initialize`, `session/resume`, `session/new`, an
 authentication) when it runs out, or still holds the session, is
 terminated and fails the node as a turn that outlives the timeout does,
 and the first turn has what opening left of the timeout. A node running
-another command starts a new session and says so. An agent that does not
-advertise resuming, or refuses the session, gets a new session and the node
+another command starts a new session and says so. It, and an agent that
+does not advertise resuming or refuses the session, gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A failed node
 loses the thread, however it fails: before its command is read, before its
 session opens, or in a turn. Each ACP node on a `full` thread records the
