@@ -36,7 +36,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use frontend_attractor::Policy;
-use frontend_attractor::kinds::{PROMPT_KIND, StageOutcome};
+use frontend_attractor::kinds::{PROMPT_KIND, RETRY_REQUESTED_CLASS, StageOutcome};
 use ir::{Control, LogStream, Metrics, Outcome, StepEvent, StepKindId, Value};
 use lithos_llm::types::{Message, Request, Response, ResponseFormat, Role, Usage};
 use lithos_llm::{Client, Error};
@@ -342,6 +342,7 @@ impl Step for PromptStep {
         let frozen = match fallback::plan_for_stage(&mut ctx, &client.0, &request).await {
             Ok(frozen) => frozen,
             Err(AgentError::Failed { class, message }) => return fail(message, &class),
+            Err(AgentError::SessionHeld(message)) => return fail(message, RETRY_REQUESTED_CLASS),
             Err(AgentError::Cancelled) => return Outcome::cancelled(),
             Err(AgentError::Model(failure)) => return fail(failure.to_string(), &failure.class()),
         };

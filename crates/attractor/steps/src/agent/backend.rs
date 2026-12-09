@@ -94,6 +94,13 @@ pub(crate) enum AgentError {
     Cancelled,
     #[error("{message}")]
     Failed { class: String, message: String },
+    /// Opening failed once the agent said the session the node was to
+    /// resume was still held, however it then failed (past the wait or the
+    /// timeout, the agent exiting, another refusal). The node never touched
+    /// the session, and something may still be moving it, so the thread
+    /// keeps it; the node fails as `retry_requested`.
+    #[error("{0}")]
+    SessionHeld(String),
     /// A typed model error, kept whole so the stage reports its class and
     /// the prompt step's own plan can read it.
     #[error("{0}")]
@@ -107,10 +114,16 @@ impl AgentError {
         }
     }
 }
+/// Why an ACP node with restricted permissions fails.
+pub(crate) const ACP_RESTRICTED_PERMISSIONS: &str =
+    "backend=acp cannot enforce restricted agent permissions; use backend=api";
+
 /// What an ACP node opens its session with.
 pub(crate) struct AcpOpen<'a> {
     /// The session the node's thread holds for this agent, to resume.
     pub resume:   Option<&'a str>,
+    /// Whether the agent last said that session was still held.
+    pub held:     bool,
     /// Where the node's timeout ends, counted from before its thread's
     /// claim.
     pub deadline: Option<Instant>,
@@ -197,7 +210,7 @@ impl Session {
                 {
                     return Err(AgentError::failed(
                         "unsupported_permissions",
-                        "backend=acp cannot enforce restricted agent permissions; use backend=api",
+                        ACP_RESTRICTED_PERMISSIONS,
                     ));
                 }
                 let command = config
@@ -229,6 +242,7 @@ impl Session {
                 // against it. A cancel stops any of them.
                 let AcpOpen {
                     resume: acp_resume,
+                    held: acp_held,
                     deadline,
                     mut deferred,
                 } = acp;
@@ -285,6 +299,9 @@ impl Session {
                     if let Some(hooks) = hooks {
                         client.with_hooks(hooks).await;
                     }
+                    if acp_held {
+                        client.resuming_held();
+                    }
                     client
                         .open_session(workspace, subagents, acp_resume, deadline)
                         .await
@@ -293,8 +310,13 @@ impl Session {
                     .await
                     .unwrap_or(Err(AcpError::Cancelled));
                 if let Err(error) = opened {
+                    let held = client.was_held() && error != AcpError::Cancelled;
                     client.terminate(ctx.env.grace()).await;
-                    return Err(error.into());
+                    return Err(if held {
+                        AgentError::SessionHeld(error.to_string())
+                    } else {
+                        error.into()
+                    });
                 }
                 client.first_turn_by(deadline);
                 client.defer(deferred);
