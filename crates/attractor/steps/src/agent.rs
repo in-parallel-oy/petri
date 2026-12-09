@@ -331,7 +331,9 @@ impl Step for AgentStep {
             let spare = |found: &AcpLookup| match took {
                 None if cancelled => false,
                 None => sessions::held_for(found, agent.as_deref()),
-                Some(_) => sessions::held_for(found, None),
+                // Without the run's sessions the take marked nothing, and the
+                // log still shows the session this node took.
+                Some(_) => sessions.is_some() && sessions::held_for(found, None),
             };
             // The loss is recorded when the node took the thread's session
             // (its take recorded nothing), or the thread held one until now;
@@ -843,18 +845,19 @@ impl AgentStep {
             && retain_thread
             && let (Some(thread), Some(sessions)) = (&resolved.thread, &sessions)
         {
-            match (&result, session.export()) {
-                (Ok(_), Some(export)) => {
-                    let uses = thread_uses + 1;
-                    sessions.retain(thread, Retained {
-                        export,
-                        node: config.node.clone(),
-                        selector: plan.original().selector(),
-                        uses,
-                        plan: plan.clone(),
-                    });
-                }
-                _ => sessions.mark_lost(thread),
+            if let (Ok(_), Some(export)) = (&result, session.export()) {
+                sessions.retain(thread, Retained {
+                    export,
+                    node: config.node.clone(),
+                    selector: plan.original().selector(),
+                    uses: thread_uses + 1,
+                    plan: plan.clone(),
+                });
+            } else {
+                // A held ACP session another node kept since this node took
+                // the thread is not this node's to lose.
+                let spare = |found: &AcpLookup| sessions::held_for(found, None);
+                let _ = sessions.lose_acp(thread, spare, || AcpLookup::Unused);
             }
         }
         // An ACP conversation outlives the node in the agent's own files; the
@@ -950,9 +953,20 @@ async fn keep_acp_thread(
     kept: Option<AcpThread>,
 ) {
     if let Some(sessions) = sessions {
-        match &kept {
-            Some(kept) => sessions.retain_acp(thread, kept.clone()),
-            None => sessions.mark_lost(thread),
+        if let Some(kept) = &kept {
+            sessions.retain_acp(thread, kept.clone());
+        } else {
+            // The node took the thread before it lost it: a held session the
+            // thread holds now is one another node kept since, which this
+            // node never saw, and the thread keeps it (its record is the
+            // thread's last).
+            let spare = |found: &AcpLookup| sessions::held_for(found, None);
+            if sessions
+                .lose_acp(thread, spare, || AcpLookup::Unused)
+                .is_none()
+            {
+                return;
+            }
         }
     }
     let session = kept.as_ref().map(|kept| kept.session.as_str());
