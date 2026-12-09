@@ -8,8 +8,10 @@
 //! ([`crate::sessions`]); every other node starts fresh. A native session
 //! reads the project documents Fabro's profile selects ([`crate::memory`])
 //! and runs its tools through the hook middleware ([`crate::hooks::tools`]).
-//! An ACP agent gets the same prompt; its tool hooks are best effort and it
-//! never reuses a thread.
+//! An ACP agent gets the same prompt; its tool hooks are best effort. An ACP
+//! node at `full` fidelity with a resolved thread resumes the agent session
+//! the thread keeps, when the same agent runs it and can resume it
+//! ([`crate::sessions`]).
 //!
 //! A native node runs on a fallback plan ([`crate::fallback`]): the route
 //! its model and provider resolve to, then the targets `[run.model.fallbacks]`
@@ -40,7 +42,7 @@ use serde_json::json;
 use smol_str::SmolStr;
 use steps::{Step, StepCtx};
 
-use crate::acp::{AgentCommand, EnvValue};
+use crate::acp::{AgentCommand, EnvValue, Opened};
 use crate::blobs::{self, OutputStore};
 use crate::compaction;
 use crate::contract::{Contract, Parsed, repair_message, validate};
@@ -50,7 +52,7 @@ use crate::fidelity::{
 };
 use crate::outcome::{ExplicitRoutes, Stage};
 use crate::pebble::{PebbleClient, Resume};
-use crate::sessions::{self, Retained, SessionService};
+use crate::sessions::{self, AcpLookup, AcpThread, Retained, SessionService};
 use crate::stage::{self, RunInfo};
 
 pub const KIND: StepKindId = AGENT_KIND;
@@ -174,6 +176,13 @@ fn default_true() -> bool {
 /// its fidelity and thread resolve: `{ kind, node, firing, attempt, fidelity,
 /// fidelity_source, thread, thread_source, reused, backend }`.
 pub const THREAD_EVENT: &str = "attractor.thread";
+
+/// The `kind` of the `StepEvent::Custom` payload an ACP node on a `full`
+/// thread emits when it ends: `{ kind, node, firing, attempt, thread, agent,
+/// session }`, the agent's root session the thread keeps, or `null` when the
+/// node failed and the thread lost its conversation. A restarted run resumes
+/// the thread's conversation from the last one (`crate::sessions`).
+pub const ACP_SESSION_EVENT: &str = "attractor.thread.acp_session";
 
 /// The `kind` of the `StepEvent::Custom` payload an agent node emits when a
 /// host's interrupt stopped its current model turn, on either backend:
@@ -392,32 +401,40 @@ impl Step for AgentStep {
                 _ => {}
             }
         }
-        if config.backend == AgentBackend::Acp
-            && resolved.thread.is_some()
+        // An ACP node at effective `full` fidelity resumes the thread's
+        // conversation when the same agent holds it; the agent keeps the
+        // conversation in the scope. Another agent starts fresh, and a lost
+        // conversation degrades the node as on the native backend.
+        let acp_agent = (config.backend == AgentBackend::Acp)
+            .then(|| config.command().ok().map(|command| command.identity()))
+            .flatten();
+        let mut acp_resume: Option<String> = None;
+        if let Some(agent) = &acp_agent
             && resolved.fidelity == Fidelity::Full
+            && let Some(thread) = resolved.thread.clone()
         {
-            ctx.log(
-                LogStream::Stderr,
-                "the ACP backend does not reuse threads; this node starts a fresh agent session",
-            )
-            .await;
+            match sessions::acp_thread(&ctx, sessions.as_deref(), &thread) {
+                AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
+                AcpLookup::Kept(kept) => {
+                    ctx.log(
+                        LogStream::Stderr,
+                        format!(
+                            "thread `{thread}` was kept by `{}`; this node runs `{agent}`, so it \
+                             starts a new session",
+                            kept.agent,
+                        ),
+                    )
+                    .await;
+                }
+                AcpLookup::Lost => resolved = config.resolve(true),
+                AcpLookup::Unused => {}
+            }
         }
-        let reused = retained.is_some();
-        let _ = ctx
-            .logs
-            .send(ir::StepEvent::Custom(json!({
-                "kind": THREAD_EVENT,
-                "node": config.node,
-                "firing": ctx.firing,
-                "attempt": ctx.attempt,
-                "fidelity": resolved.fidelity.as_str(),
-                "fidelity_source": resolved.fidelity_source.as_str(),
-                "thread": resolved.thread,
-                "thread_source": resolved.thread_source.map(Source::as_str),
-                "reused": reused,
-                "backend": match config.backend { AgentBackend::Api => "api", AgentBackend::Acp => "acp" },
-            })))
-            .await;
+        // The native node's thread is settled; an ACP node's is once its
+        // session is open.
+        if config.backend == AgentBackend::Api {
+            record_thread(&ctx, &config, &resolved, retained.is_some()).await;
+        }
         // A retained thread continues on its own plan, at the route it
         // reached; a fresh session starts this node's plan at its original.
         // Pebble runs the routes after the one reached; the session's plan
@@ -445,8 +462,25 @@ impl Step for AgentStep {
                 (plan.clone(), Resume::Fresh(plan))
             }
         };
-        let open = Box::pin(Session::open(&config, &mut ctx, resume));
-        let mut session = match open.await {
+        let open = Box::pin(Session::open(
+            &config,
+            &mut ctx,
+            resume,
+            acp_resume.as_deref(),
+        ));
+        let opened = open.await;
+        if config.backend == AgentBackend::Acp {
+            let resumed = opened
+                .as_ref()
+                .is_ok_and(|session| matches!(session.acp_session(), Some((_, Opened::Resumed))));
+            // A conversation the agent could not resume is lost: the new
+            // session starts from the preamble.
+            if acp_resume.is_some() && !resumed {
+                resolved = config.resolve(true);
+            }
+            record_thread(&ctx, &config, &resolved, resumed).await;
+        }
+        let mut session = match opened {
             Ok(session) => session,
             Err(AgentError::Cancelled) => return Outcome::cancelled(),
             Err(AgentError::Failed { class, message }) => return fail(message, &class),
@@ -490,6 +524,39 @@ impl Step for AgentStep {
                 _ => sessions.mark_lost(thread),
             }
         }
+        // An ACP conversation outlives the node in the agent's own files; the
+        // thread keeps its session, and the log records it for a restarted
+        // run. A failed node loses the thread.
+        if let Some(agent) = &acp_agent
+            && retain_thread
+            && let Some(thread) = &resolved.thread
+        {
+            let kept = match (&result, session.acp_session()) {
+                (Ok(_), Some((id, _))) => Some(AcpThread {
+                    session: id.to_owned(),
+                    agent:   agent.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(sessions) = &sessions {
+                match &kept {
+                    Some(kept) => sessions.retain_acp(thread, kept.clone()),
+                    None => sessions.mark_lost(thread),
+                }
+            }
+            let _ = ctx
+                .logs
+                .send(ir::StepEvent::Custom(json!({
+                    "kind": ACP_SESSION_EVENT,
+                    "node": config.node,
+                    "firing": ctx.firing,
+                    "attempt": ctx.attempt,
+                    "thread": thread,
+                    "agent": agent,
+                    "session": kept.map(|kept| kept.session),
+                })))
+                .await;
+        }
         let shutdown = session.shutdown(reason, ctx.env.grace()).await;
         let result = match result {
             Ok(stage) => shutdown.map(|()| stage),
@@ -523,6 +590,26 @@ impl Step for AgentStep {
         };
         outcome
     }
+}
+
+/// Record how the node's fidelity and thread resolved ([`THREAD_EVENT`]).
+/// `reused` says the node continues the thread's conversation.
+async fn record_thread(ctx: &StepCtx, config: &AgentConfig, resolved: &Resolved, reused: bool) {
+    let _ = ctx
+        .logs
+        .send(ir::StepEvent::Custom(json!({
+            "kind": THREAD_EVENT,
+            "node": config.node,
+            "firing": ctx.firing,
+            "attempt": ctx.attempt,
+            "fidelity": resolved.fidelity.as_str(),
+            "fidelity_source": resolved.fidelity_source.as_str(),
+            "thread": resolved.thread,
+            "thread_source": resolved.thread_source.map(Source::as_str),
+            "reused": reused,
+            "backend": match config.backend { AgentBackend::Api => "api", AgentBackend::Acp => "acp" },
+        })))
+        .await;
 }
 
 async fn run_session(

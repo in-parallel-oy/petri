@@ -6,7 +6,10 @@
 //! (after `authenticate` when the agent asks for it), `session/prompt`, with
 //! `session/update` notifications streaming the agent's text, thoughts, tool
 //! calls, plan and context usage back, and `session/request_permission`
-//! requests answered by the run's tool hooks. Written against the wire
+//! requests answered by the run's tool hooks. A node continuing a thread's
+//! conversation opens it with `session/resume` instead of `session/new`
+//! when the agent advertises `sessionCapabilities.resume` (the agent keeps
+//! the conversation itself, in the scope). Written against the wire
 //! protocol rather than the `agent-client-protocol` crate: the subset a turn
 //! needs is small, and the transport is Petri's [`ProcessHandle`] rather
 //! than a socket the crate owns.
@@ -135,6 +138,15 @@ pub struct Turn {
     pub text: String,
 }
 
+/// How [`Client::open_session`] opened the root session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// A new conversation, through `session/new`.
+    New,
+    /// The earlier conversation the caller named, through `session/resume`.
+    Resumed,
+}
+
 /// The stage a client serves, for the events it reports in Petri's own
 /// vocabulary, and the mask set its envelopes pass through.
 #[derive(Clone, Debug)]
@@ -155,6 +167,8 @@ pub struct Client {
     stage:        Stage,
     next_id:      u64,
     session_id:   Option<String>,
+    /// How the root session was opened, once it is.
+    opened:       Option<Opened>,
     exited:       bool,
     exit_grace:   Duration,
     stderr_tail:  String,
@@ -219,6 +233,7 @@ impl Client {
             stage,
             next_id: 1,
             session_id: None,
+            opened: None,
             exited: false,
             exit_grace: env.grace(),
             stderr_tail: String::new(),
@@ -256,6 +271,16 @@ impl Client {
             let _ = self.logs.send(warning).await;
         }
         self.hooks = Some(hooks);
+    }
+
+    /// The root session, once one is open.
+    pub fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    /// How the root session was opened, once it is.
+    pub fn opened(&self) -> Option<Opened> {
+        self.opened
     }
 
     /// The stage's ACP metrics: the turns, the usage the session usage
@@ -647,12 +672,23 @@ impl Client {
         }
     }
 
-    /// `initialize` then `session/new` in `cwd`. An agent that answers
-    /// `session/new` with `auth_required` is authenticated with the API-key
-    /// method it advertised (the key is in its environment), then asked
-    /// again.
+    /// `initialize`, then the root session in `cwd`: `session/resume` of
+    /// `resume` when the caller names an earlier session and the agent
+    /// advertises `sessionCapabilities.resume`, else `session/new`. An agent
+    /// that cannot resume the session (it refuses, or does not advertise
+    /// resuming) gets a new one, and the client says so on stderr; the
+    /// caller reads which it got from [`Client::opened`]. `session/resume`
+    /// replays nothing, so the earlier conversation is not recorded again.
+    /// An agent that answers either request with `auth_required` is
+    /// authenticated with the API-key method it advertised (the key is in
+    /// its environment), then asked again.
     /// `subagents` offers the agent native sub-agent sessions.
-    pub async fn open_session(&mut self, cwd: &str, subagents: bool) -> Result<(), AcpError> {
+    pub async fn open_session(
+        &mut self,
+        cwd: &str,
+        subagents: bool,
+        resume: Option<&str>,
+    ) -> Result<(), AcpError> {
         let mut scratch = Turn::default();
         let id = self
             .request("initialize", initialize_params(subagents))
@@ -663,17 +699,58 @@ impl Client {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let new_session = json!({ "cwd": cwd, "mcpServers": [] });
-        let id = self.request("session/new", new_session.clone()).await?;
-        let result = match self.response(id, "session/new", &mut scratch).await {
+        if let Some(session) = resume {
+            if resumable(&initialized) {
+                let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
+                match self.session_request("session/resume", params).await {
+                    Ok(_) => {
+                        self.session_id = Some(session.to_owned());
+                        self.opened = Some(Opened::Resumed);
+                        return Ok(());
+                    }
+                    Err(AcpError::Rejected { message, .. }) => {
+                        self.log_line(format!(
+                            "the agent could not resume session `{session}` ({message}); this \
+                             node starts a new session"
+                        ))
+                        .await;
+                    }
+                    Err(other) => return Err(other),
+                }
+            } else {
+                self.log_line(
+                    "the agent does not advertise `session/resume`; this node starts a new session"
+                        .to_owned(),
+                )
+                .await;
+            }
+        }
+        let result = self
+            .session_request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
+            .await?;
+        let session = result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
+        self.session_id = Some(session.to_string());
+        self.opened = Some(Opened::New);
+        Ok(())
+    }
+
+    /// One session-opening request. An `auth_required` answer authenticates
+    /// with the agent's API-key method and asks once more.
+    async fn session_request(&mut self, method: &str, params: Value) -> Result<Value, AcpError> {
+        let mut scratch = Turn::default();
+        let id = self.request(method, params.clone()).await?;
+        match self.response(id, method, &mut scratch).await {
             Err(AcpError::Rejected {
                 code: Some(AUTH_REQUIRED),
                 message,
                 ..
             }) => {
-                let Some(method) = api_key_method(&self.auth_methods) else {
+                let Some(auth) = api_key_method(&self.auth_methods) else {
                     return Err(AcpError::Rejected {
-                        method:  "session/new".into(),
+                        method:  method.into(),
                         message: format!(
                             "{message} (the agent requires authentication and advertises no \
                              API-key method)"
@@ -681,28 +758,27 @@ impl Client {
                         code:    Some(AUTH_REQUIRED),
                     });
                 };
-                let _ = self
-                    .logs
-                    .send(StepEvent::Log {
-                        stream: LogStream::Stderr,
-                        line:   format!("authenticating with the agent's `{method}` method"),
-                    })
+                self.log_line(format!("authenticating with the agent's `{auth}` method"))
                     .await;
                 let id = self
-                    .request("authenticate", json!({ "methodId": method }))
+                    .request("authenticate", json!({ "methodId": auth }))
                     .await?;
                 self.response(id, "authenticate", &mut scratch).await?;
-                let id = self.request("session/new", new_session).await?;
-                self.response(id, "session/new", &mut scratch).await?
+                let id = self.request(method, params).await?;
+                self.response(id, method, &mut scratch).await
             }
-            other => other?,
-        };
-        let session = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
-        self.session_id = Some(session.to_string());
-        Ok(())
+            other => other,
+        }
+    }
+
+    async fn log_line(&mut self, line: String) {
+        let _ = self
+            .logs
+            .send(StepEvent::Log {
+                stream: LogStream::Stderr,
+                line,
+            })
+            .await;
     }
 
     /// One prompt turn. `control` delivers steering (`Deliver` text is queued
@@ -859,6 +935,14 @@ fn exit_detail(outcome: Result<ExitStatus, EnvError>) -> String {
             _ => ": exit status unavailable".to_owned(),
         },
     }
+}
+
+/// Whether the agent's `initialize` answer advertises `session/resume`
+/// (`agentCapabilities.sessionCapabilities.resume`, an object).
+fn resumable(initialized: &Value) -> bool {
+    initialized
+        .pointer("/agentCapabilities/sessionCapabilities/resume")
+        .is_some_and(Value::is_object)
 }
 
 /// The `initialize` request: no client file system, and native sub-agent

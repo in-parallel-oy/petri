@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::AgentConfig;
-use crate::acp::{AcpError, AcpHooks, Client, Stage};
+use crate::acp::{AcpError, AcpHooks, Client, Opened, Stage};
 use crate::fallback::{ModelFailure, Plan};
 use crate::hooks::{ToolHookBinding, step_view};
 use crate::pebble::{NativeSession, Resume};
@@ -131,12 +131,15 @@ impl From<AcpError> for AgentError {
 impl Session {
     /// Open the node's session. `resume` says where a native conversation
     /// comes from (a plan's route, or a retained export with the plan it
-    /// carries); an ACP node ignores it (ACP never reuses threads and runs
-    /// no fallback, and the caller has said so).
+    /// carries); an ACP node ignores it (ACP runs no fallback). `acp_resume`
+    /// names the ACP session a node continuing its thread resumes; the
+    /// client starts a new one when the agent cannot, and
+    /// [`Session::acp_session`] says which it got.
     pub(crate) async fn open(
         config: &AgentConfig,
         ctx: &mut StepCtx,
         resume: Resume,
+        acp_resume: Option<&str>,
     ) -> Result<Self, AgentError> {
         match config.backend {
             AgentBackend::Api => NativeSession::open(config, ctx, resume)
@@ -205,7 +208,7 @@ impl Session {
                 }
                 let subagents = command.is_codex_acp();
                 if let Err(error) = client
-                    .open_session(ctx.env.workspace_path(), subagents)
+                    .open_session(ctx.env.workspace_path(), subagents, acp_resume)
                     .await
                 {
                     client.terminate(ctx.env.grace()).await;
@@ -215,6 +218,15 @@ impl Session {
             }
         }
     }
+    /// The ACP agent's root session and how it was opened. A native session
+    /// has none.
+    pub(crate) fn acp_session(&self) -> Option<(&str, Opened)> {
+        match self {
+            Self::Acp(client) => client.session_id().zip(client.opened()),
+            Self::Pebble(_) => None,
+        }
+    }
+
     /// One prompt turn. `deadline` is the node's `timeout`, which an ACP
     /// agent consumes itself (`TimeoutPolicy::HandlerManaged`, as Fabro hands
     /// its `timeout_ms` to the ACP turn): a turn that outlives it is
