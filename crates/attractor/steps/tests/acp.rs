@@ -2097,13 +2097,32 @@ async fn a_crash_during_a_first_held_wait_resumes_the_session_as_held() {
                 && value["held"] == json!(true))
         })
         .expect("b records the session held");
+    // The record is `b`'s, written while it waits: before `b` records how
+    // its thread resolved, which it does once it gives up.
+    let resolved = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread" && value["node"] == "b")
+        })
+        .expect("b resolves its thread");
+    assert!(
+        cut < resolved,
+        "b records the session held before it gives up"
+    );
     let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
         .expect("a prefix of the log");
     // The re-run `b`'s agent refuses the session for another reason: only
     // the held record keeps it from starting a new session.
     let mut resumed = graph;
-    node_config(&mut resumed, "b")["acp"]["config"]["env"] =
-        json!({ "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" });
+    let script = scripted_agent(&dir);
+    node_config(&mut resumed, "b")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script.to_str().expect("utf-8")],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
     let (driver, _) = runtime(&dir, MapSecrets::empty())
         .resume_driver(resumed, truncated)
         .expect("resumes");
@@ -2113,6 +2132,12 @@ async fn a_crash_during_a_first_held_wait_resumes_the_session_as_held() {
         output["failure_class"],
         json!("retry_requested"),
         "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("after saying it was still held")),
+        "the re-run b refuses on its held record, not a held answer: {output}"
     );
     assert_eq!(session_of_turn(&report, "c"), first);
     assert_eq!(session_of_turn(&report, "d"), first);

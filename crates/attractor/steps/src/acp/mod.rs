@@ -927,7 +927,8 @@ impl Client {
                                 return Err(AcpError::HeldNotRecorded { session, message });
                             }
                             Err(_) => {
-                                let message = "not written within the node's timeout".into();
+                                let message =
+                                    "not written within the node's timeout or the held wait".into();
                                 return Err(AcpError::HeldNotRecorded { session, message });
                             }
                         }
