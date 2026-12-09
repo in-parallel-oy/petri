@@ -10,17 +10,20 @@
 //! `crates/fabro/frontend/tests/hooks.rs`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fs, future};
 
 use attractor_steps::acp::ENVELOPE_KIND;
 use attractor_steps::register;
 use frontend_attractor::load;
 use runtime::driver::{EventObserver, ExecutionReport, ObserveError};
 use runtime::engine::{EngineState, Event, EventLog, EventRecord};
-use runtime::executor::{MapSecrets, Retention};
+use runtime::executor::{
+    AcquireContext, EnvError, EnvHandle, Executor, MapSecrets, ReleaseReport, Retention,
+    ScopeOutcome, ScopeSpec, SpawnEnv, SpawnTarget,
+};
 use runtime::frontend::{CompileInputs, NoFiles};
 use runtime::ir::{ExprOrValue, Graph, RunStatus, StepEvent, Value};
 use runtime::{RunOptions, Runtime};
@@ -1017,4 +1020,91 @@ async fn an_agent_that_never_answers_an_opening_request_fails_within_the_nodes_t
             "{silent_on}: {node} outlived its timeout: {took:?}"
         );
     }
+}
+
+/// Holds every spawn forever, as a spawn layer that never resolves the
+/// process's credentials would. The graph it serves starts no process but
+/// its agent.
+struct StalledSpawn;
+
+#[async_trait::async_trait]
+impl SpawnEnv for StalledSpawn {
+    async fn apply(
+        &self,
+        _target: SpawnTarget,
+        _env: &mut BTreeMap<SmolStr, SmolStr>,
+    ) -> Result<(), EnvError> {
+        future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+struct StallingLayer(Arc<dyn Executor>);
+
+#[async_trait::async_trait]
+impl Executor for StallingLayer {
+    async fn acquire(
+        &self,
+        scope: &ScopeSpec,
+        ctx: &AcquireContext,
+    ) -> Result<EnvHandle, EnvError> {
+        let handle = self.0.acquire(scope, ctx).await?;
+        Ok(handle.with_spawn_env(Arc::new(StalledSpawn)))
+    }
+
+    async fn release(&self, handle: EnvHandle, outcome: ScopeOutcome) -> ReleaseReport {
+        self.0.release(handle, outcome).await
+    }
+}
+
+/// Starting the agent counts against the node's timeout: a spawn layer that
+/// never finishes fails the node as a turn that outlives the timeout does,
+/// and no agent starts.
+#[tokio::test]
+async fn a_spawn_that_never_finishes_fails_within_the_nodes_timeout() {
+    let dir = RunDir::new("acp-spawn-timeout");
+    let agent = scripted_agent(&dir);
+    let initialize = dir.path().join("initialize.json");
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t", timeout="2s",
+               max_retries=0, on_failure="exit"]
+            start -> a -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_INITIALIZE_PARAMS", initialize.to_str().expect("utf-8")),
+        ],
+    );
+    let started = Instant::now();
+    let report = runtime(&dir, MapSecrets::empty())
+        .executor_layer(|inner| Arc::new(StallingLayer(inner)))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    let took = started.elapsed();
+    assert_eq!(status_of(&report, "a").as_deref(), Some("failure"));
+    let output = output_of(&report, "a");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("outlived the node's timeout")),
+        "{output}"
+    );
+    assert!(!initialize.exists(), "the agent was started");
+    assert!(
+        took < Duration::from_secs(20),
+        "a outlived its timeout: {took:?}"
+    );
 }
