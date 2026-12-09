@@ -484,7 +484,9 @@ impl AgentStep {
             && resolved.fidelity == Fidelity::Full
             && let Some(thread) = resolved.thread.clone()
         {
-            match sessions::acp_thread(ctx, sessions.as_deref(), &thread) {
+            // Taken, not only read: a node on the thread in a parallel
+            // branch then finds it lost rather than resume the same session.
+            match sessions::take_acp_thread(ctx, sessions.as_deref(), &thread) {
                 AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
                 AcpLookup::Held(kept) if &kept.agent == agent => {
                     acp_held = true;
