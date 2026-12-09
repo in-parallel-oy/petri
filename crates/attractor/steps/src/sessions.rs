@@ -23,7 +23,7 @@
 //! files outlive the run's process.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pebble_coding_agent::CodingAgentExport;
 use runtime::driver::{RecoveredRun, ResumeInfo};
@@ -123,18 +123,15 @@ pub(crate) fn acp_thread(
     sessions: Option<&SessionService>,
     thread: &str,
 ) -> AcpLookup {
-    if let Some(sessions) = sessions {
-        if let Some(kept) = sessions.acp(thread) {
-            return if sessions.held(thread) {
-                AcpLookup::Held(kept)
-            } else {
-                AcpLookup::Kept(kept)
-            };
-        }
-        if sessions.lost(thread) {
-            return AcpLookup::Lost;
-        }
+    match sessions.and_then(|sessions| sessions.acp_lookup(thread)) {
+        Some(found) => found,
+        None => acp_thread_from_log(ctx, thread),
     }
+}
+
+/// The thread's conversation as the log has it, for a thread the run's own
+/// sessions have no record of.
+fn acp_thread_from_log(ctx: &StepCtx, thread: &str) -> AcpLookup {
     let found = ctx
         .capability::<ResumeInfo>()
         .map_or(AcpLookup::Unused, |resume| {
@@ -143,6 +140,23 @@ pub(crate) fn acp_thread(
     match found {
         AcpLookup::Unused if recovered(ctx) => AcpLookup::Lost,
         found => found,
+    }
+}
+
+/// Take the ACP conversation a node on `thread` continues, as
+/// [`acp_thread`] finds it, and mark the thread lost in one step: a node
+/// running at the same time on the thread, in a parallel branch, finds it
+/// lost and starts its own session, as a native node finds nothing to take,
+/// rather than resume the same session alongside it. The node puts back
+/// what it leaves the thread once it is done.
+pub(crate) fn take_acp_thread(
+    ctx: &StepCtx,
+    sessions: Option<&SessionService>,
+    thread: &str,
+) -> AcpLookup {
+    match sessions {
+        Some(sessions) => sessions.take_acp(thread, || acp_thread_from_log(ctx, thread)),
+        None => acp_thread(ctx, None, thread),
     }
 }
 
@@ -237,6 +251,9 @@ pub struct SessionService {
     /// no node has touched since: a node resuming it never falls back to a
     /// new session the earlier one may still be moving.
     held:     Mutex<HashSet<String>>,
+    /// Held while a node takes a thread's ACP conversation, so two nodes
+    /// cannot both take it.
+    taking:   Mutex<()>,
 }
 
 impl SessionService {
@@ -248,6 +265,7 @@ impl SessionService {
     /// puts it back with [`SessionService::retain`]; a caller that fails
     /// simply does not, which disposes of it.
     pub fn take(&self, thread: &str) -> Option<Retained> {
+        let _taking = self.taking();
         self.retained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -257,6 +275,7 @@ impl SessionService {
     /// Keep the session for the next node on this thread. An ACP session
     /// the thread held no longer has this node's turns.
     pub fn retain(&self, thread: &str, retained: Retained) {
+        let _taking = self.taking();
         self.retained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -294,9 +313,52 @@ impl SessionService {
             .cloned()
     }
 
+    /// What the run's own sessions hold for the thread's ACP conversation:
+    /// `None` when they have no record of the thread.
+    fn acp_lookup(&self, thread: &str) -> Option<AcpLookup> {
+        if let Some(kept) = self.acp(thread) {
+            return Some(if self.held(thread) {
+                AcpLookup::Held(kept)
+            } else {
+                AcpLookup::Kept(kept)
+            });
+        }
+        self.lost(thread).then_some(AcpLookup::Lost)
+    }
+
+    /// Take the thread's ACP conversation (`in_log` says what it is when
+    /// the sessions have no record of the thread) and mark the thread lost,
+    /// in one step: whoever takes it next finds it lost until the taker
+    /// puts back what it leaves the thread.
+    pub(crate) fn take_acp(&self, thread: &str, in_log: impl FnOnce() -> AcpLookup) -> AcpLookup {
+        let _taking = self.taking();
+        let found = self.acp_lookup(thread).unwrap_or_else(in_log);
+        self.lose(thread);
+        found
+    }
+
+    /// Every change to what a thread holds, and every take, runs under this
+    /// lock: a take never sees a change half made (a held session without
+    /// its held mark, say).
+    fn taking(&self) -> MutexGuard<'_, ()> {
+        self.taking.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Keep the ACP conversation for the next node on this thread. A native
     /// export the thread held no longer has this node's turns.
     pub fn retain_acp(&self, thread: &str, kept: AcpThread) {
+        let _taking = self.taking();
+        self.keep_acp(thread, kept, false);
+    }
+
+    /// Keep an ACP session the agent still held, which the node therefore
+    /// never touched: the next node resumes it as held.
+    pub fn retain_held_acp(&self, thread: &str, kept: AcpThread) {
+        let _taking = self.taking();
+        self.keep_acp(thread, kept, true);
+    }
+
+    fn keep_acp(&self, thread: &str, kept: AcpThread, held: bool) {
         self.acp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -305,21 +367,14 @@ impl SessionService {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(thread);
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(thread);
+        let mut held_threads = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held {
+            held_threads.insert(thread.to_owned());
+        } else {
+            held_threads.remove(thread);
+        }
+        drop(held_threads);
         self.settle(thread);
-    }
-
-    /// Keep an ACP session the agent still held, which the node therefore
-    /// never touched: the next node resumes it as held.
-    pub fn retain_held_acp(&self, thread: &str, kept: AcpThread) {
-        self.retain_acp(thread, kept);
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(thread.to_owned());
     }
 
     /// Whether the agent last said the thread's ACP session was still held.
@@ -334,6 +389,11 @@ impl SessionService {
     /// cancelled), whichever backend held it: a native export no longer has
     /// the failed node's turns either.
     pub fn mark_lost(&self, thread: &str) {
+        let _taking = self.taking();
+        self.lose(thread);
+    }
+
+    fn lose(&self, thread: &str) {
         self.acp
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -391,6 +451,9 @@ impl SessionService {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
     use ir::FiringId;
     use serde_json::json;
 
@@ -528,6 +591,90 @@ mod tests {
                 "{field:?}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_takers_of_an_acp_thread_never_both_get_its_session() {
+        let sessions = SessionService::new();
+        let session = AcpThread {
+            session: "s-1".into(),
+            agent:   json!(["codex-acp"]).to_string(),
+        };
+        for round in 0..200 {
+            if round % 2 == 0 {
+                sessions.retain_acp("t", session.clone());
+            } else {
+                sessions.retain_held_acp("t", session.clone());
+            }
+            let start = Barrier::new(8);
+            let taken: Vec<AcpLookup> = thread::scope(|scope| {
+                let takers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            sessions.take_acp("t", || AcpLookup::Unused)
+                        })
+                    })
+                    .collect();
+                takers
+                    .into_iter()
+                    .map(|taker| taker.join().expect("the taker finishes"))
+                    .collect()
+            });
+            let resumed = taken
+                .iter()
+                .filter(|found| matches!(found, AcpLookup::Kept(_) | AcpLookup::Held(_)))
+                .count();
+            assert_eq!(resumed, 1, "round {round}: {taken:?}");
+            assert!(
+                taken.iter().all(|found| matches!(
+                    found,
+                    AcpLookup::Kept(_) | AcpLookup::Held(_) | AcpLookup::Lost
+                )),
+                "round {round}: {taken:?}"
+            );
+        }
+        // A held session kept while others take the thread is never taken
+        // without its held mark.
+        for round in 0..200 {
+            sessions.mark_lost("t");
+            let start = Barrier::new(5);
+            let taken: Vec<AcpLookup> = thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    sessions.retain_held_acp("t", session.clone());
+                });
+                let takers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            sessions.take_acp("t", || AcpLookup::Unused)
+                        })
+                    })
+                    .collect();
+                takers
+                    .into_iter()
+                    .map(|taker| taker.join().expect("the taker finishes"))
+                    .collect()
+            });
+            assert!(
+                taken
+                    .iter()
+                    .all(|found| !matches!(found, AcpLookup::Kept(_))),
+                "round {round}: {taken:?}"
+            );
+        }
+        // A thread the sessions have no record of is taken from the log
+        // once; a later taker finds it lost.
+        let fresh = SessionService::new();
+        assert_eq!(
+            fresh.take_acp("u", || AcpLookup::Kept(session.clone())),
+            AcpLookup::Kept(session.clone())
+        );
+        assert_eq!(
+            fresh.take_acp("u", || AcpLookup::Kept(session.clone())),
+            AcpLookup::Lost
+        );
     }
 
     #[test]
