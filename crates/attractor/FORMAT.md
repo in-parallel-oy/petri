@@ -710,7 +710,8 @@ summary, rather than resume the same session alongside it, and the thread
 holds whichever session the last of them leaves. A node that took the
 thread and then fails or is cancelled without keeping a session leaves the
 thread a session another node left held on it since, whatever agent it
-runs, since it never saw that session; native nodes do the same. A node
+runs, since it never saw that session; a native node that fails leaves
+the thread any held ACP session, since it never touches one. A node
 that fails without recording what it leaves the thread records the loss
 only when its take found a session or an unused thread, or the thread
 held a session until then: a thread already lost may be another node's,

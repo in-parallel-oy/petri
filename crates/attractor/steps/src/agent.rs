@@ -854,10 +854,11 @@ impl AgentStep {
                     plan: plan.clone(),
                 });
             } else {
-                // A held ACP session another node kept since this node took
-                // the thread is not this node's to lose.
+                // A native node never touches an ACP session: a held one the
+                // thread holds (in this process, or in the log of a run
+                // resumed after a crash) is not its to lose.
                 let spare = |found: &AcpLookup| sessions::held_for(found, None);
-                let _ = sessions.lose_acp(thread, spare, || AcpLookup::Unused);
+                let _ = sessions::lose_acp_thread(ctx, Some(sessions), thread, spare);
             }
         }
         // An ACP conversation outlives the node in the agent's own files; the
@@ -958,8 +959,8 @@ async fn keep_acp_thread(
         } else {
             // The node took the thread before it lost it: a held session the
             // thread holds now is one another node kept since, which this
-            // node never saw, and the thread keeps it (its record is the
-            // thread's last).
+            // node never saw, and the thread keeps it, with that node's
+            // record of it.
             let spare = |found: &AcpLookup| sessions::held_for(found, None);
             if sessions
                 .lose_acp(thread, spare, || AcpLookup::Unused)
