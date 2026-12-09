@@ -649,12 +649,13 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`. Starting the agent and opening its
-session count against the timeout: an agent that has not answered an
-opening request (`initialize`, `session/resume`, `session/new`, an
-authentication) when it runs out, or still holds the session, is
-terminated and fails the node as a turn that outlives the timeout does,
-and the first turn has what opening left of the timeout. A node running
+and never past the node's `timeout`. Starting the agent (its spawn, with
+any layer the executor puts on it) and opening its session count against
+the timeout: a spawn not finished when it runs out, or an agent that has
+not answered an opening request (`initialize`, `session/resume`,
+`session/new`, an authentication) or still holds the session, fails the
+node as a turn that outlives the timeout does, the agent terminated if it
+started, and the first turn has what opening left of the timeout. A node running
 another command starts a new session and says so. It, and an agent that
 does not advertise resuming or refuses the session, gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A failed node

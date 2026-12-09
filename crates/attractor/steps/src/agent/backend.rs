@@ -106,6 +106,20 @@ impl AgentError {
         }
     }
 }
+/// `future` within `limit`, the deadline the node's timeout of so many
+/// milliseconds sets: past it, the opening timed out.
+async fn within<T>(
+    limit: Option<(Instant, u64)>,
+    future: impl Future<Output = Result<T, AcpError>>,
+) -> Result<T, AcpError> {
+    match limit {
+        Some((deadline, ms)) => timeout_at(time::Instant::from_std(deadline), future)
+            .await
+            .unwrap_or(Err(AcpError::OpeningTimedOut(ms))),
+        None => future.await,
+    }
+}
+
 impl From<AcpError> for AgentError {
     /// A turn that fails after the agent started asks for a retry. Fabro's
     /// ACP backend turns every such failure (the process exits before the
@@ -175,21 +189,30 @@ impl Session {
                     scope:   ctx.scope,
                     masker:  ctx.secrets.masker(),
                 };
-                // The node's timeout starts here: starting the agent and
-                // opening its session (a held session waited for, above all)
-                // count against it.
+                // The node's timeout starts here: starting the agent (a
+                // spawn layer resolving its credentials, say), readying its
+                // hooks and opening its session (a held session waited for,
+                // above all) all count against it.
                 let opening = Instant::now();
                 let deadline = config
                     .timeout_ms
                     .map(|ms| opening + Duration::from_millis(ms));
-                let mut client = Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage)
-                    .await
-                    .map_err(|e| AgentError::failed("spawn_failed", e.to_string()))?;
+                let limit = deadline.zip(config.timeout_ms);
+                // A spawn cut off by the timeout has no process to stop yet,
+                // or one the executor's scope release fences.
+                let spawn = Client::spawn(ctx.env.as_ref(), spec, ctx.logs.clone(), stage);
+                let mut client = match within(limit, spawn).await {
+                    Ok(client) => client,
+                    Err(timed_out @ AcpError::OpeningTimedOut(_)) => return Err(timed_out.into()),
+                    Err(error) => {
+                        return Err(AgentError::failed("spawn_failed", error.to_string()));
+                    }
+                };
                 // The hook service is asked at the two boundaries ACP has (a
                 // permission request, a reported tool call finishing),
                 // whoever serves it. The service also says which tool hooks
                 // are configured, so the node can say what each one sees.
-                if let Some(handle) = ctx.capability::<HookServiceHandle>() {
+                let hooks = ctx.capability::<HookServiceHandle>().map(|handle| {
                     let service = &handle.0;
                     let mut post = service.configured_hooks(HookPoint::AfterToolUse);
                     post.extend(service.configured_hooks(HookPoint::AfterToolFailure));
@@ -206,27 +229,26 @@ impl Session {
                         ctx.firing,
                         ctx.attempt,
                     );
-                    let hooks = AcpHooks::new(
+                    Arc::new(AcpHooks::new(
                         binding,
                         service.configured_hooks(HookPoint::BeforeToolUse),
                         post,
-                    );
-                    client.with_hooks(Arc::new(hooks)).await;
-                }
+                    ))
+                });
                 let subagents = command.is_codex_acp();
                 // Every opening request (`initialize`, `session/resume`,
                 // `session/new`, an authentication) waits within the
                 // timeout: an agent that never answers one is terminated.
-                let open =
-                    client.open_session(ctx.env.workspace_path(), subagents, acp_resume, deadline);
-                let opened = match (deadline, config.timeout_ms) {
-                    (Some(deadline), Some(ms)) => {
-                        timeout_at(time::Instant::from_std(deadline), open)
-                            .await
-                            .unwrap_or(Err(AcpError::OpeningTimedOut(ms)))
+                let workspace = ctx.env.workspace_path();
+                let opened = within(limit, async {
+                    if let Some(hooks) = hooks {
+                        client.with_hooks(hooks).await;
                     }
-                    _ => open.await,
-                };
+                    client
+                        .open_session(workspace, subagents, acp_resume, deadline)
+                        .await
+                })
+                .await;
                 if let Err(error) = opened {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());

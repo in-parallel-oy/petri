@@ -149,8 +149,9 @@ pub enum AcpError {
          ({waited_ms}ms after it first said so)"
     )]
     HeldPastTimeout { session: String, waited_ms: u64 },
-    /// Opening the session outlived the node's timeout.
-    #[error("opening the agent's session outlived the node's timeout ({0}ms)")]
+    /// Starting the agent or opening its session outlived the node's
+    /// timeout.
+    #[error("starting the agent or opening its session outlived the node's timeout ({0}ms)")]
     OpeningTimedOut(u64),
     #[error("cancelled")]
     Cancelled,
