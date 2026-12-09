@@ -668,7 +668,9 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`. The thread's claim (below), starting
+and never past the node's `timeout`; one still held after that minute fails
+the node (`retry_requested`) rather than starting a new session the earlier
+one may still be moving. The thread's claim (below), starting
 the agent (its spawn, with any layer the executor puts on it) and opening
 its session count against the timeout: a claim not written, a spawn not
 finished when it runs out, or an agent that has not answered an opening

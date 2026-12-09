@@ -124,6 +124,28 @@ const SESSION_HELD: &str = "thread_active_writer";
 const SESSION_HELD_WAIT: Duration = Duration::from_secs(60);
 const SESSION_HELD_RETRY: Duration = Duration::from_secs(2);
 
+/// What a node does when the agent says the session to resume is still
+/// held, having waited `waited` so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldNext {
+    /// Ask again after [`SESSION_HELD_RETRY`].
+    Retry,
+    /// The node's timeout runs out before the next ask.
+    PastTimeout,
+    /// The node has asked for [`SESSION_HELD_WAIT`] already.
+    PastWait,
+}
+
+fn held_next(waited: Duration, now: Instant, deadline: Option<Instant>) -> HeldNext {
+    if deadline.is_some_and(|deadline| now + SESSION_HELD_RETRY > deadline) {
+        HeldNext::PastTimeout
+    } else if waited >= SESSION_HELD_WAIT {
+        HeldNext::PastWait
+    } else {
+        HeldNext::Retry
+    }
+}
+
 /// Why a turn did not complete.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcpError {
@@ -148,6 +170,14 @@ pub enum AcpError {
          ({waited_ms}ms after it first said so)"
     )]
     HeldPastTimeout { session: String, waited_ms: u64 },
+    /// The agent still held the session to resume once the node had asked
+    /// for it again for [`SESSION_HELD_WAIT`]. The node does not start a new
+    /// session meanwhile: the earlier one may still be moving.
+    #[error(
+        "the agent still held session `{session}` after the node asked for it again for \
+         {waited_ms}ms"
+    )]
+    HeldPastWait { session: String, waited_ms: u64 },
     /// Starting the agent or opening its session outlived the node's
     /// timeout.
     #[error("starting the agent or opening its session outlived the node's timeout ({0}ms)")]
@@ -787,7 +817,8 @@ impl Client {
     /// says is still held ([`SESSION_HELD`]) is asked for again every
     /// [`SESSION_HELD_RETRY`], for up to [`SESSION_HELD_WAIT`] and never past
     /// `deadline`, the node's timeout: a session still held then fails the
-    /// node as a turn that outlives the timeout does.
+    /// node as a turn that outlives the timeout does, rather than starting a
+    /// new session the earlier one may still be moving.
     async fn resume_session(
         &mut self,
         cwd: &str,
@@ -806,14 +837,17 @@ impl Client {
                 Err(AcpError::Rejected {
                     reason: Some(reason),
                     ..
-                }) if reason == SESSION_HELD && waited < SESSION_HELD_WAIT => {
-                    if deadline
-                        .is_some_and(|deadline| Instant::now() + SESSION_HELD_RETRY > deadline)
-                    {
-                        return Err(AcpError::HeldPastTimeout {
-                            session:   session.to_owned(),
-                            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                        });
+                }) if reason == SESSION_HELD => {
+                    let session = session.to_owned();
+                    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                    match held_next(waited, Instant::now(), deadline) {
+                        HeldNext::Retry => {}
+                        HeldNext::PastTimeout => {
+                            return Err(AcpError::HeldPastTimeout { session, waited_ms });
+                        }
+                        HeldNext::PastWait => {
+                            return Err(AcpError::HeldPastWait { session, waited_ms });
+                        }
                     }
                     if waited.is_zero() {
                         self.log_line(format!(
@@ -1170,6 +1204,33 @@ fn steer_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_session_is_asked_for_again_until_the_wait_or_the_timeout_runs_out() {
+        let now = Instant::now();
+        let ask = |waited, deadline| held_next(waited, now, deadline);
+        assert_eq!(ask(Duration::ZERO, None), HeldNext::Retry);
+        assert_eq!(
+            ask(
+                SESSION_HELD_WAIT
+                    .checked_sub(SESSION_HELD_RETRY)
+                    .expect("the retry fits in the wait"),
+                None
+            ),
+            HeldNext::Retry
+        );
+        assert_eq!(ask(SESSION_HELD_WAIT, None), HeldNext::PastWait);
+        assert_eq!(
+            ask(SESSION_HELD_WAIT + SESSION_HELD_RETRY, None),
+            HeldNext::PastWait
+        );
+        let soon = now + SESSION_HELD_RETRY / 2;
+        assert_eq!(ask(Duration::ZERO, Some(soon)), HeldNext::PastTimeout);
+        assert_eq!(ask(SESSION_HELD_WAIT, Some(soon)), HeldNext::PastTimeout);
+        let later = now + SESSION_HELD_WAIT * 2;
+        assert_eq!(ask(Duration::ZERO, Some(later)), HeldNext::Retry);
+        assert_eq!(ask(SESSION_HELD_WAIT, Some(later)), HeldNext::PastWait);
+    }
 
     #[test]
     fn the_api_key_method_is_the_marked_one_else_the_named_one() {
