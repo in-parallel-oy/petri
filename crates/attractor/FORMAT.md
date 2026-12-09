@@ -649,10 +649,12 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`, which opening the session counts
-against: a session still held when the timeout runs out fails the node as
-a turn that outlives the timeout does, and the first turn has what opening
-left of the timeout. A node running
+and never past the node's `timeout`. Starting the agent and opening its
+session count against the timeout: an agent that has not answered an
+opening request (`initialize`, `session/resume`, `session/new`, an
+authentication) when it runs out, or still holds the session, is
+terminated and fails the node as a turn that outlives the timeout does,
+and the first turn has what opening left of the timeout. A node running
 another command starts a new session and says so. An agent that does not
 advertise resuming, or refuses the session, gets a new session and the node
 reads `full` as `summary:high`, as for any lost conversation. A failed node
@@ -663,9 +665,12 @@ session it leaves as a `StepEvent::Custom` with
 `thread`, `agent`, `session`; `session` is `null` when the node failed, and
 `agent` too when its command could not be read). `agent` is the command's
 program and arguments as a JSON array of strings. A node records the loss
-before it opens its session and the session it keeps once its turns are
-done, so a run that crashes mid-node resumes from its log with the thread
-lost rather than resuming a conversation the node may already have moved. Unlike a native conversation, an ACP one
+before it opens its session, and opens it only once the run's stores have
+written that record (a store that cannot write fails the node,
+`retry_requested`, before its agent starts); it records the session it
+keeps once its turns are done. A run that crashes mid-node so resumes from
+its log with the thread lost rather than resuming a conversation the node
+may already have moved. Unlike a native conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.
