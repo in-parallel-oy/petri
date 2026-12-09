@@ -658,7 +658,10 @@ session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node failed, and
 `agent` too when its command could not be read). `agent` is the command's
-program and arguments as a JSON array of strings. Unlike a native conversation, an ACP one
+program and arguments as a JSON array of strings. A node records the loss
+before it opens its session and the session it keeps once its turns are
+done, so a run that crashes mid-node resumes from its log with the thread
+lost rather than resuming a conversation the node may already have moved. Unlike a native conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.

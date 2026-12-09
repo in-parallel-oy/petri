@@ -18,7 +18,7 @@ use attractor_steps::acp::ENVELOPE_KIND;
 use attractor_steps::register;
 use frontend_attractor::load;
 use runtime::driver::ExecutionReport;
-use runtime::engine::Event;
+use runtime::engine::{Event, EventLog};
 use runtime::executor::{MapSecrets, Retention};
 use runtime::frontend::{CompileInputs, NoFiles};
 use runtime::ir::{ExprOrValue, Graph, RunStatus, StepEvent, Value};
@@ -623,7 +623,14 @@ async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
         .iter()
         .map(|e| json!([e["node"], e["thread"], e["session"]]))
         .collect();
-    assert_eq!(kept, [json!(["a", "t", first]), json!(["b", "t", first])]);
+    // Each node records the loss before it touches the session, then the
+    // session it keeps.
+    assert_eq!(kept, [
+        json!(["a", "t", null]),
+        json!(["a", "t", first]),
+        json!(["b", "t", null]),
+        json!(["b", "t", first]),
+    ]);
     let logs = log_lines(&report);
     assert!(
         logs.iter().any(|line| line.contains("is still held")),
@@ -765,10 +772,74 @@ async fn a_node_that_cannot_open_its_session_loses_the_thread() {
             .map(|e| json!([e["node"], e["session"]]))
             .collect();
         assert_eq!(
-            kept[..2],
-            [json!(["a", first]), json!(["b", null])],
+            kept[..4],
+            [
+                json!(["a", null]),
+                json!(["a", first]),
+                json!(["b", null]),
+                json!(["c", null]),
+            ],
             "{broken}"
         );
-        assert_eq!(kept[2][0], "c", "{broken}");
+        assert_eq!(kept[4][0], "c", "{broken}");
     }
+}
+
+/// A run that crashes while a node holds the thread's session resumes from
+/// its log without resuming that session: the node recorded the loss before
+/// it touched the session, so the redispatched node starts a new session
+/// from the preamble instead of prompting a conversation the crashed one
+/// may already have moved.
+#[tokio::test]
+async fn a_run_resumed_after_a_crash_mid_node_does_not_resume_the_session() {
+    let dir = RunDir::new("acp-thread-crash");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    assert_eq!(report.status, RunStatus::Success);
+    let first = session_of_turn(&report, "a");
+
+    // The log as a crash would leave it: cut at `b`'s first exchange with
+    // its agent, once it is already talking to it.
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == ENVELOPE_KIND && value["node"] == "b")
+        })
+        .expect("b talks to its agent");
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    fs::remove_file(&resumed).expect("the first run's b resumed");
+
+    let (driver, info) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    assert!(!info.redispatched.is_empty(), "b runs again");
+    let report = driver.run().await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert!(
+        !resumed.exists(),
+        "the resumed b must not resume a's session"
+    );
+    assert_ne!(session_of_turn(&report, "b"), first);
+    let b = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .rfind(|t| t["node"] == "b")
+        .expect("b's thread");
+    assert_eq!(b["reused"], false);
+    assert_eq!(b["fidelity"], "summary:high");
 }
