@@ -320,14 +320,25 @@ impl Step for AgentStep {
             // a command that does not parse) never touched a session the
             // agent said it still held: the thread keeps it, unless the node
             // runs another agent, whose node loses the thread as it would
-            // at its claim. A cancel still loses it.
-            let held = !matches!(outcome.status, Status::Cancelled)
-                && matches!(
-                    sessions::acp_thread(&ctx, sessions.as_deref(), &thread),
-                    AcpLookup::Held(kept) if agent.as_ref().is_none_or(|agent| *agent == kept.agent)
-                );
-            if !held {
-                keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
+            // at its claim. A cancel still loses it. Whether the thread
+            // holds such a session is read and acted on in one step, so a
+            // session another node keeps held meanwhile is not lost.
+            let lost = if matches!(outcome.status, Status::Cancelled) {
+                if let Some(sessions) = &sessions {
+                    sessions.mark_lost(&thread);
+                }
+                true
+            } else {
+                sessions::lose_acp_thread_unless_held(
+                    &ctx,
+                    sessions.as_deref(),
+                    &thread,
+                    agent.as_deref(),
+                )
+            };
+            if lost {
+                let event = acp_session_event(ctx.firing, ctx.attempt, &node, &thread, None, None);
+                let _ = ctx.logs.send(event).await;
             }
         }
         outcome
