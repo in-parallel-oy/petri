@@ -92,6 +92,16 @@ impl AgentCommand {
         self
     }
 
+    /// The agent the command launches: its program and arguments, without
+    /// the environment. A thread's conversation is resumed only by the same
+    /// agent.
+    pub fn identity(&self) -> String {
+        iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     /// Whether the command launches codex-acp (by path, or as an npm
     /// package), the one agent offered native sub-agent sessions.
     pub fn is_codex_acp(&self) -> bool {

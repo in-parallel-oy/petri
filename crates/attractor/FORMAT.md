@@ -638,10 +638,32 @@ later node at effective `full` on the same thread resumes it from Pebble's
 export with its own event sink, question handler, tool hooks and metrics
 bound; a node that names another model than the retained conversation's warns
 and continues it on the retained route. A failed node discards its session,
-as Fabro does. ACP never reuses a session. Each resolution is a
-`StepEvent::Custom` with `kind = "attractor.thread"` (`node`, `firing`,
-`attempt`, `fidelity`, `fidelity_source`, `thread`, `thread_source`,
-`reused`, `backend`).
+as Fabro does.
+
+An ACP agent keeps its conversation itself, in the scope, so the thread
+keeps only the agent's root session id and the agent command (program and
+arguments) that owns it. A later ACP node at effective `full` on the thread
+running the same command opens the session with `session/resume` when the
+agent advertises `sessionCapabilities.resume`; `session/resume` replays
+nothing, so the earlier conversation is not recorded again. A session the
+agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
+its shared app-server keeps a session for a few seconds after the process
+that held it exits) is asked for again every 2 seconds for up to a minute. A node running
+another command starts a new session and says so. An agent that does not
+advertise resuming, or refuses the session, gets a new session and the node
+reads `full` as `summary:high`, as for any lost conversation. A failed node
+loses the thread. Each ACP node on a `full` thread records the session it
+leaves as a `StepEvent::Custom` with `kind = "attractor.thread.acp_session"`
+(`node`, `firing`, `attempt`, `thread`, `agent`, `session`; `session` is
+`null` when the node failed). Unlike a native conversation, an ACP one
+survives a restart: a resumed run takes the thread's last such event and
+resumes that session, since the agent's files outlive the run's process.
+Fabro's own ACP backend never reuses a session; this is Petri's extension.
+
+Each resolution is a `StepEvent::Custom` with `kind = "attractor.thread"`
+(`node`, `firing`, `attempt`, `fidelity`, `fidelity_source`, `thread`,
+`thread_source`, `reused`, `backend`). An ACP node records it once its
+session is open, so `reused` says whether the session was resumed.
 
 ### Hooks
 
