@@ -302,11 +302,13 @@ impl Step for AgentStep {
         // session it ran in or nothing: however the node ends without
         // keeping one (a bad config, a command that does not parse, a
         // session that never opens, a failed or cancelled turn), the thread
-        // is lost.
+        // is lost, except a session its agent said it still held, which a
+        // node that did not cancel never touched.
         let acp_thread = (config.backend == AgentBackend::Acp)
             .then(|| config.resolve(false))
             .filter(|resolved| resolved.fidelity == Fidelity::Full)
             .and_then(|resolved| resolved.thread);
+        let agent = config.command().ok().map(|command| command.identity());
         let node = config.node.clone();
         let mut recorded = false;
         let outcome = self.stage(config, &mut ctx, &mut recorded).await;
@@ -316,12 +318,13 @@ impl Step for AgentStep {
             let sessions = ctx.capability::<SessionService>();
             // A node that failed before it claimed the thread (a bad config,
             // a command that does not parse) never touched a session the
-            // agent said it still held: the thread keeps it. A cancel still
-            // loses it.
+            // agent said it still held: the thread keeps it, unless the node
+            // runs another agent, whose node loses the thread as it would
+            // at its claim. A cancel still loses it.
             let held = !matches!(outcome.status, Status::Cancelled)
                 && matches!(
                     sessions::acp_thread(&ctx, sessions.as_deref(), &thread),
-                    AcpLookup::Held(_)
+                    AcpLookup::Held(kept) if agent.as_ref().is_none_or(|agent| *agent == kept.agent)
                 );
             if !held {
                 keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
@@ -334,7 +337,8 @@ impl Step for AgentStep {
 impl AgentStep {
     /// The stage itself. `recorded` is set once an ACP node on a `full`
     /// thread has recorded what it leaves the thread: the loss it records
-    /// before touching the session, then the session it keeps.
+    /// before touching the session, then the session it keeps, or a held
+    /// session it kept untouched.
     async fn stage(
         &self,
         mut config: AgentConfig,
@@ -550,7 +554,8 @@ impl AgentStep {
         // resume a conversation this node may already have moved. The node
         // records the session it keeps once its turns are done. A claim that
         // is not written (cancelled, timed out, refused) leaves the loss to
-        // the wrapper's record.
+        // the wrapper's record, unless it was not cancelled and the agent
+        // said the session was held: the node then keeps that session.
         if config.backend == AgentBackend::Acp
             && retain_thread
             && let Some(thread) = &resolved.thread

@@ -1744,32 +1744,55 @@ async fn a_held_session_is_resumed_after_a_crash() {
         .expect("b keeps the held session");
     let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
         .expect("a prefix of the log");
+    // After the crash `c`'s agent refuses the session for another reason:
+    // the session is still held, so `c` fails rather than start a new one,
+    // and `d` resumes it.
+    let script = scripted_agent(&dir);
+    let mut graph = graph;
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script.to_str().expect("utf-8")],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
     let (driver, _) = runtime(&dir, MapSecrets::empty())
         .resume_driver(graph, truncated)
         .expect("resumes");
     let report = driver.run().await;
-    assert_eq!(status_of(&report, "c").as_deref(), Some("success"));
-    assert_eq!(session_of_turn(&report, "c"), first);
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("retry_requested"),
+        "{}",
+        output_of(&report, "c")
+    );
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), first);
 }
 
 /// A node that fails before it claims a held session's thread (a command
 /// that does not parse, a config it rejects) leaves the session there.
 #[tokio::test]
 async fn a_node_failing_before_its_claim_leaves_a_held_session() {
-    for broken in ["a command that does not parse", "too many output retries"] {
+    for (broken, class) in [
+        ("a command that does not parse", "acp_unconfigured"),
+        ("too many output retries", "bad_config"),
+        ("restricted permissions", "unsupported_permissions"),
+    ] {
         let dir = RunDir::new("acp-thread-held-early");
         let mut graph = held_graph(&dir);
         let c = node_config(&mut graph, "c");
-        if broken == "a command that does not parse" {
-            c["acp"] = json!({ "config": { "command": "python3", "args": "not a list" } });
-        } else {
-            c["output_retries"] = json!(1000);
+        match class {
+            "acp_unconfigured" => {
+                c["acp"] = json!({ "config": { "command": "python3", "args": "not a list" } });
+            }
+            "bad_config" => c["output_retries"] = json!(1000),
+            _ => c["permissions"] = json!("read-only"),
         }
         let report = run(&dir, graph, MapSecrets::empty()).await;
-        assert_ne!(
-            status_of(&report, "c").as_deref(),
-            Some("success"),
-            "{broken}"
+        assert_eq!(
+            output_of(&report, "c")["failure_class"],
+            json!(class),
+            "{broken}: {}",
+            output_of(&report, "c")
         );
         assert_eq!(
             status_of(&report, "d").as_deref(),
