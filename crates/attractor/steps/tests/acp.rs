@@ -20,7 +20,7 @@ use attractor_steps::pebble::PebbleClient;
 use attractor_steps::register;
 use frontend_attractor::load;
 use pebble_coding_agent::test_support::{ScriptedCall, scripted_client, text_response};
-use runtime::driver::{EventObserver, ExecutionReport, ObserveError};
+use runtime::driver::{EventObserver, ExecutionReport, ObserveError, RecoveredRun};
 use runtime::engine::{EngineState, Event, EventLog, EventRecord};
 use runtime::executor::{
     AcquireContext, EnvError, EnvHandle, Executor, MapSecrets, ReleaseReport, Retention,
@@ -1326,4 +1326,71 @@ async fn a_failed_acp_node_loses_the_thread_for_a_native_node_after_it() {
         .expect("n2's thread");
     assert_eq!(n2["reused"], false, "{n2}");
     assert_eq!(n2["fidelity"], "summary:high", "{n2}");
+}
+
+/// In a run recovered from storage, a thread the run's sessions and the
+/// execution's log have no record of may have been used by work an earlier
+/// process ran, so its first node reads `full` as `summary:high`; the next
+/// node on it continues what that node left in this process, on either
+/// backend.
+#[tokio::test]
+async fn a_recovered_run_starts_an_unrecorded_thread_from_a_summary_then_continues_it() {
+    let dir = RunDir::new("acp-thread-recovered");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let (client, _provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("native one")),
+        ScriptedCall::response(text_response("native two")),
+    ]);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", default_model="test/model", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            n1 [prompt="One", fidelity="full", thread_id="native", backend="api"]
+            n2 [prompt="Two", fidelity="full", thread_id="native", backend="api"]
+            a [prompt="Three", fidelity="full", thread_id="acp", backend="acp"]
+            b [prompt="Four", fidelity="full", thread_id="acp", backend="acp"]
+            start -> n1 -> n2 -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+        ],
+    );
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .capability(RecoveredRun)
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let threads = of_kind(&report, "attractor.thread");
+    let thread = |node: &str| {
+        threads
+            .iter()
+            .rfind(|t| t["node"] == node)
+            .unwrap_or_else(|| panic!("{node}'s thread"))
+            .clone()
+    };
+    for node in ["n1", "a"] {
+        let t = thread(node);
+        assert_eq!(t["reused"], false, "{node}: {t}");
+        assert_eq!(t["fidelity"], "summary:high", "{node}: {t}");
+    }
+    for node in ["n2", "b"] {
+        let t = thread(node);
+        assert_eq!(t["reused"], true, "{node}: {t}");
+        assert_eq!(t["fidelity"], "full", "{node}: {t}");
+    }
+    assert!(resumed.exists(), "b resumes a's session");
 }

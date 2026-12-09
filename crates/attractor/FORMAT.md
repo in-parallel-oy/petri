@@ -619,24 +619,31 @@ previous node's id. `thread_id` on a node or edge without effective `full`
 fidelity is `attractor.thread_id_requires_fidelity_full` at load. The first
 node of a parallel branch has no thread and an explicit `full` reads as
 `summary:high` (Fabro's branch rule), so a thread never reaches into a
-branch. A thread does carry across a `loop_restart`: the successor execution
-shares the run's sessions. They live in memory, though, so in a run
-recovered from storage a successor execution, whether resumed or started
-after the recovery, reads a thread its own log has no record of as lost. A node whose
-thread's conversation was discarded (its predecessor on the thread failed,
-the run resumed and the conversation was native, or a node of the other
-backend used the thread since) also reads `full` as `summary:high`, once,
-and starts the thread again. This is Fabro's own rule for a restart: its `AgentApiBackend` keeps
-full-fidelity sessions in an in-memory map per worker, so a resumed node
-runs from the `summary:high` preamble there too. Petri does not persist
-retained native threads across `petri resume` for the same reason; an ACP
-thread is restored from the log (below).
+branch. A thread does carry across a `loop_restart` and into a child
+workflow: every execution of the run shares the run's sessions. A node
+whose thread's conversation was discarded (its predecessor on the thread
+failed, the run resumed and the conversation was native, or a node of the
+other backend used the thread since) reads `full` as `summary:high`, once,
+and starts the thread again. This is Fabro's own rule for a restart: its
+`AgentApiBackend` keeps full-fidelity sessions in an in-memory map per
+worker, so a resumed node runs from the `summary:high` preamble there too.
+Petri does not persist retained native threads across `petri resume` for
+the same reason; an ACP thread is restored from the log (below).
 
 Recovery identifies previously used threads from their recorded thread
 events, even when the interrupted stage was a command. The first successful
 agent on a lost thread retains its rebuilt conversation, so later agents on
-that thread return to `full` fidelity. A thread that was never used before
-the restart still starts fresh, except in a successor execution (above).
+that thread return to `full` fidelity. An execution's log shows only its own
+use of a thread, though. An execution that follows other work of the run (a
+`loop_restart` successor, or a child workflow's execution) cannot see the
+threads that work used, so once a coordinator has recovered the run from
+storage (resumed it after it had declared an execution), such an execution
+reads a thread that neither the run's sessions in this process nor its own
+log has a record of as lost, one nobody had used included. What this
+process's sessions hold comes first and is continued. In the root's first
+execution, a thread that was never used before the restart still starts
+fresh; one that only a child workflow used before the crash does too, since
+the root's log does not show it.
 
 The native backend retains a successful node's conversation per thread for
 the run (`attractor_steps::sessions::SessionService`, one per invocation). A

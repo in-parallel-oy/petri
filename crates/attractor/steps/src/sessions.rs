@@ -37,21 +37,23 @@ use crate::fallback::Plan;
 /// A resume loses the in-memory exports, including threads used by stages
 /// that already finished. Their thread events survive in the execution log,
 /// as do the sessions ACP nodes on the thread kept, which a native node
-/// cannot continue either.
+/// cannot continue either. An execution that follows other work of a
+/// recovered run cannot see that work's threads, so for it every thread the
+/// run's sessions do not hold is lost; the caller consults this only then.
 pub(crate) fn lost_on_resume(ctx: &StepCtx, thread: &str) -> bool {
-    recovered_successor(ctx)
+    recovered(ctx)
         || ctx
             .capability::<ResumeInfo>()
             .is_some_and(|resume| had_conversation_in_log(resume.log.events(), thread))
 }
 
-/// Whether the node runs in a successor execution (one a `loop_restart`
-/// started) of a run recovered from storage. Its threads carry over from
-/// its predecessors in memory, which an earlier process held and its own
-/// log does not show, whether it was resumed or started after the recovery.
-fn recovered_successor(ctx: &StepCtx) -> bool {
-    ctx.capability::<RecoveredRun>()
-        .is_some_and(|recovered| recovered.execution_index > 0)
+/// Whether the node's execution follows other work of a run recovered from
+/// storage (see [`RecoveredRun`]). Threads carry across a run's executions
+/// and invocations in memory, which an earlier process held; the
+/// execution's own log shows only its own use of them. Callers consult this
+/// only once the run's sessions have no record of the thread.
+fn recovered(ctx: &StepCtx) -> bool {
+    ctx.capability::<RecoveredRun>().is_some()
 }
 
 /// Whether any node on `thread` among `events` had a conversation on it.
@@ -131,7 +133,7 @@ pub(crate) fn acp_thread(
             acp_thread_in_log(resume.log.events(), thread, &json!(ctx.firing))
         });
     match found {
-        AcpLookup::Unused if recovered_successor(ctx) => AcpLookup::Lost,
+        AcpLookup::Unused if recovered(ctx) => AcpLookup::Lost,
         found => found,
     }
 }

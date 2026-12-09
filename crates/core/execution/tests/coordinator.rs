@@ -1292,7 +1292,7 @@ async fn a_restart_declares_a_successor_in_the_same_invocation() {
 
 /// What each execution's step saw of the recovery marker.
 #[derive(Default)]
-struct SeenRecovery(Mutex<Vec<Option<u32>>>);
+struct SeenRecovery(Mutex<Vec<bool>>);
 
 struct RecoveryProbe;
 
@@ -1306,9 +1306,7 @@ impl Step for RecoveryProbe {
             Ok(seen) => seen,
             Err(error) => return error.into(),
         };
-        let recovered = ctx
-            .capability::<RecoveredRun>()
-            .map(|recovered| recovered.execution_index);
+        let recovered = ctx.capability::<RecoveredRun>().is_some();
         seen.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1318,9 +1316,9 @@ impl Step for RecoveryProbe {
 }
 
 /// A coordinator that continues a stored run marks every execution it
-/// drives as recovered, with the execution's index: here a `loop_restart`
-/// successor declared before the crash and started afresh after it. A
-/// fresh run's executions carry no mark.
+/// drives as recovered: here a `loop_restart` successor declared before the
+/// crash and started afresh after it. A fresh run's executions carry no
+/// mark.
 #[tokio::test]
 async fn a_resumed_coordinator_marks_the_executions_it_drives_as_recovered() {
     let directory = RunDir::new("coordinator-recovered-successor");
@@ -1397,6 +1395,59 @@ async fn a_resumed_coordinator_marks_the_executions_it_drives_as_recovered() {
 
     assert_eq!(
         *seen.0.lock().unwrap_or_else(PoisonError::into_inner),
-        vec![None, None, Some(1)]
+        vec![false, false, true]
+    );
+}
+
+/// A run whose creation was cut short before it declared an execution ran
+/// nothing in the earlier process, so resuming it marks nothing recovered,
+/// not even a `loop_restart` successor.
+#[tokio::test]
+async fn a_resumed_run_that_never_declared_an_execution_is_not_marked_recovered() {
+    let directory = RunDir::new("coordinator-recovered-nothing");
+    let mut builder = GraphBuilder::bare();
+    let scope = builder.add_scope(Scope::new(ScopeId::new(0)));
+    let start = builder.add_step("start", scope, RecoveryProbe::NAME);
+    let target = builder.add_step("target", scope, RecoveryProbe::NAME);
+    builder.mark_entry(start);
+    builder.link(start, target);
+    builder.node_mut(start).routing.groups[0].arms[0].transition = EdgeTransition::Restart;
+    let graph = builder.build();
+    let digest = {
+        let key = RunKey::new("test");
+        let logs = RunDirStore::new(directory.path())
+            .open(&key, Access::Create {
+                owner: OwnerId::mint(),
+            })
+            .await
+            .expect("the run is created");
+        let mut store = CoordinatorStore::create(logs, key, Vec::new())
+            .await
+            .expect("store");
+        let (digest, _) = store.register_graph(&graph).await.expect("graph registers");
+        digest
+    };
+    let seen = Arc::new(SeenRecovery::default());
+    let runtime = Runtime::standard()
+        .step(RecoveryProbe)
+        .capability(seen.clone())
+        .options(RunOptions::new(directory.path()));
+    let mut coordinator = Coordinator::resume(
+        runtime.prepare_run(directory.path()),
+        Vec::new(),
+        CoordinatorOptions::default(),
+    )
+    .await
+    .expect("the coordinator resumes");
+    let result = coordinator
+        .run_root(digest, BTreeMap::new())
+        .await
+        .expect("the root starts");
+    assert_eq!(result.status, RunStatus::Success);
+    coordinator.finish().await;
+    assert_eq!(
+        *seen.0.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![false, false],
+        "nor its successor, which follows only this process's work"
     );
 }
