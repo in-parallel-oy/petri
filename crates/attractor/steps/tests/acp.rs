@@ -1806,3 +1806,58 @@ async fn a_node_failing_before_its_claim_leaves_a_held_session() {
         );
     }
 }
+
+/// The minute a held session is waited for is wall-clock time, asks
+/// included: an agent that says the session is held and then stops
+/// answering fails a node with no timeout of its own once the minute is
+/// out, and the thread keeps the session.
+#[tokio::test]
+async fn a_held_session_wait_ends_on_time_when_the_agent_stops_answering() {
+    let dir = RunDir::new("acp-thread-held-silent");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            start -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1"),
+            ("ACP_RESUME_SILENT_AFTER_HELD", "1"),
+        ],
+    );
+    let started = Instant::now();
+    let report = timeout(
+        Duration::from_secs(120),
+        run(&dir, graph, MapSecrets::empty()),
+    )
+    .await
+    .expect("the held wait ends on time");
+    assert!(
+        started.elapsed() < Duration::from_secs(90),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        output_of(&report, "b")["failure_class"],
+        json!("retry_requested"),
+        "{}",
+        output_of(&report, "b")
+    );
+    let first = session_of_turn(&report, "a");
+    let b = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|r| r["node"] == "b")
+        .expect("b's record");
+    assert_eq!(b["session"], json!(first), "{b}");
+    assert_eq!(b["untouched"], json!(true), "{b}");
+}

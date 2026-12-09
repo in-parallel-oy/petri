@@ -125,25 +125,34 @@ const SESSION_HELD_WAIT: Duration = Duration::from_secs(60);
 const SESSION_HELD_RETRY: Duration = Duration::from_secs(2);
 
 /// What a node does when the agent says the session to resume is still
-/// held, having waited `waited` so far.
+/// held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeldNext {
     /// Ask again after [`SESSION_HELD_RETRY`].
     Retry,
     /// The node's timeout runs out before the next ask.
     PastTimeout,
-    /// The node has asked for [`SESSION_HELD_WAIT`] already.
+    /// The next ask would fall past [`SESSION_HELD_WAIT`] since the agent
+    /// first said the session was held.
     PastWait,
 }
 
-fn held_next(waited: Duration, now: Instant, deadline: Option<Instant>) -> HeldNext {
+/// `held_until` is when [`SESSION_HELD_WAIT`] runs out, counted on the wall
+/// clock from the agent's first saying the session was held, so the time
+/// its answers take counts too; `deadline` is the node's timeout.
+fn held_next(now: Instant, held_until: Instant, deadline: Option<Instant>) -> HeldNext {
     if deadline.is_some_and(|deadline| now + SESSION_HELD_RETRY > deadline) {
         HeldNext::PastTimeout
-    } else if waited >= SESSION_HELD_WAIT {
+    } else if now + SESSION_HELD_RETRY > held_until {
         HeldNext::PastWait
     } else {
         HeldNext::Retry
     }
+}
+
+/// The milliseconds since `since`, for an error.
+fn millis_since(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Why a turn did not complete.
@@ -844,9 +853,33 @@ impl Client {
         deadline: Option<Instant>,
     ) -> Result<bool, AcpError> {
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
-        let mut waited = Duration::ZERO;
+        // When the agent first said the session was held, in this node or,
+        // for a client resuming a held session, now. From then on the wait,
+        // and every ask within it, ends a minute later on the wall clock,
+        // whatever the node's timeout: an agent that stops answering cannot
+        // keep the node waiting past it.
+        let mut held_since = self.held.then(Instant::now);
+        let mut announced = false;
         loop {
-            match self.session_request("session/resume", params.clone()).await {
+            let request = self.session_request("session/resume", params.clone());
+            let answered = match held_since {
+                None => request.await,
+                Some(since) => {
+                    // The last ask, at the end of the wait, has one retry
+                    // interval to be answered.
+                    let answer_by = since + SESSION_HELD_WAIT + SESSION_HELD_RETRY;
+                    match time::timeout_at(time::Instant::from_std(answer_by), request).await {
+                        Ok(answered) => answered,
+                        Err(_) => {
+                            return Err(AcpError::HeldPastWait {
+                                session:   session.to_owned(),
+                                waited_ms: millis_since(since),
+                            });
+                        }
+                    }
+                }
+            };
+            match answered {
                 Ok(_) => {
                     self.session_id = Some(session.to_owned());
                     self.opened = Some(Opened::Resumed);
@@ -857,9 +890,10 @@ impl Client {
                     ..
                 }) if reason == SESSION_HELD => {
                     self.held = true;
+                    let since = *held_since.get_or_insert_with(Instant::now);
                     let session = session.to_owned();
-                    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
-                    match held_next(waited, Instant::now(), deadline) {
+                    let waited_ms = millis_since(since);
+                    match held_next(Instant::now(), since + SESSION_HELD_WAIT, deadline) {
                         HeldNext::Retry => {}
                         HeldNext::PastTimeout => {
                             return Err(AcpError::HeldPastTimeout { session, waited_ms });
@@ -868,7 +902,8 @@ impl Client {
                             return Err(AcpError::HeldPastWait { session, waited_ms });
                         }
                     }
-                    if waited.is_zero() {
+                    if !announced {
+                        announced = true;
                         self.log_line(format!(
                             "session `{session}` is still held by the agent's earlier process; \
                              waiting up to {}s for it to be let go",
@@ -877,7 +912,6 @@ impl Client {
                         .await;
                     }
                     time::sleep(SESSION_HELD_RETRY).await;
-                    waited += SESSION_HELD_RETRY;
                 }
                 // A refusal once the agent said the session was held, here
                 // or in an earlier node, is no sign it was let go: the node
@@ -1248,29 +1282,26 @@ mod tests {
 
     #[test]
     fn a_held_session_is_asked_for_again_until_the_wait_or_the_timeout_runs_out() {
-        let now = Instant::now();
-        let ask = |waited, deadline| held_next(waited, now, deadline);
-        assert_eq!(ask(Duration::ZERO, None), HeldNext::Retry);
+        let since = Instant::now();
+        let until = since + SESSION_HELD_WAIT;
+        let at = |elapsed: Duration, deadline| held_next(since + elapsed, until, deadline);
+        let last_ask = SESSION_HELD_WAIT
+            .checked_sub(SESSION_HELD_RETRY)
+            .expect("the retry fits in the wait");
+        assert_eq!(at(Duration::ZERO, None), HeldNext::Retry);
+        assert_eq!(at(last_ask, None), HeldNext::Retry);
+        // Time spent waiting on the agent's answers counts, not only the
+        // retry intervals.
         assert_eq!(
-            ask(
-                SESSION_HELD_WAIT
-                    .checked_sub(SESSION_HELD_RETRY)
-                    .expect("the retry fits in the wait"),
-                None
-            ),
-            HeldNext::Retry
-        );
-        assert_eq!(ask(SESSION_HELD_WAIT, None), HeldNext::PastWait);
-        assert_eq!(
-            ask(SESSION_HELD_WAIT + SESSION_HELD_RETRY, None),
+            at(last_ask + Duration::from_millis(1), None),
             HeldNext::PastWait
         );
-        let soon = now + SESSION_HELD_RETRY / 2;
-        assert_eq!(ask(Duration::ZERO, Some(soon)), HeldNext::PastTimeout);
-        assert_eq!(ask(SESSION_HELD_WAIT, Some(soon)), HeldNext::PastTimeout);
-        let later = now + SESSION_HELD_WAIT * 2;
-        assert_eq!(ask(Duration::ZERO, Some(later)), HeldNext::Retry);
-        assert_eq!(ask(SESSION_HELD_WAIT, Some(later)), HeldNext::PastWait);
+        assert_eq!(at(SESSION_HELD_WAIT * 10, None), HeldNext::PastWait);
+        let soon = since + SESSION_HELD_RETRY / 2;
+        assert_eq!(at(Duration::ZERO, Some(soon)), HeldNext::PastTimeout);
+        let later = since + SESSION_HELD_WAIT * 2;
+        assert_eq!(at(Duration::ZERO, Some(later)), HeldNext::Retry);
+        assert_eq!(at(SESSION_HELD_WAIT, Some(later)), HeldNext::PastWait);
     }
 
     #[test]

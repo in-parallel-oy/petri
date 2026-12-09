@@ -31,6 +31,8 @@
 # ACP_RESUME_HELD=<n> refuses the first n `session/resume` requests as
 # codex-acp does while its app-server still holds the session
 # (`data.reason` `thread_active_writer`).
+# ACP_RESUME_SILENT_AFTER_HELD=1 never answers a `session/resume` once it
+# has refused the n held ones, as an agent that hangs would.
 # ACP_SILENT_ON=<method> never answers requests for that method, as an agent
 # that hangs would.
 #
@@ -283,7 +285,14 @@ for line in sys.stdin:
     elif method == "session/resume":
         params = message.get("params", {})
         record("ACP_RESUME_PARAMS", json.dumps(params, separators=(",", ":")))
-        if resume_held < int(os.environ.get("ACP_RESUME_HELD", "0")):
+        held_limit = int(os.environ.get("ACP_RESUME_HELD", "0"))
+        if (
+            held_limit
+            and resume_held >= held_limit
+            and os.environ.get("ACP_RESUME_SILENT_AFTER_HELD") == "1"
+        ):
+            continue
+        if resume_held < held_limit:
             resume_held += 1
             send({
                 "jsonrpc": "2.0",
