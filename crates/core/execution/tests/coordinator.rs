@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use driver::RecoveredRun;
 use driver::lifecycle::{ExecutionHooks, HookContext, Note, RunFinished};
 use execution::{
     Access, CallSite, Coordinator, CoordinatorEvent, CoordinatorInvocationClient,
@@ -1287,4 +1288,166 @@ async fn a_restart_declares_a_successor_in_the_same_invocation() {
         Some(EngineExit::Restart { .. })
     ));
     coordinator.finish().await;
+}
+
+/// What each execution's step saw of the recovery marker.
+#[derive(Default)]
+struct SeenRecovery(Mutex<Vec<bool>>);
+
+struct RecoveryProbe;
+
+#[async_trait::async_trait]
+impl Step for RecoveryProbe {
+    const NAME: &'static str = "test/recovery_probe";
+    type Config = ();
+
+    async fn run(&self, (): (), ctx: StepCtx) -> Outcome {
+        let seen = match ctx.require_capability::<Arc<SeenRecovery>>() {
+            Ok(seen) => seen,
+            Err(error) => return error.into(),
+        };
+        let recovered = ctx.capability::<RecoveredRun>().is_some();
+        seen.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(recovered);
+        Outcome::success(serde_json::Value::Null)
+    }
+}
+
+/// A coordinator that continues a stored run marks each execution it drives
+/// that follows other work of the run as recovered: here a `loop_restart`
+/// successor declared before the crash and started afresh after it. A fresh
+/// run's executions carry no mark.
+#[tokio::test]
+async fn a_resumed_coordinator_marks_the_executions_it_drives_as_recovered() {
+    let directory = RunDir::new("coordinator-recovered-successor");
+    let seen = Arc::new(SeenRecovery::default());
+    let mut options = RunOptions::new(directory.path());
+    options.retention = Retention::Always;
+    let runtime = Runtime::standard()
+        .step(RecoveryProbe)
+        .capability(seen.clone())
+        .options(options);
+    let mut coordinator = Coordinator::create(
+        runtime.prepare_run(directory.path()),
+        Vec::new(),
+        CoordinatorOptions::default(),
+    )
+    .await
+    .expect("the coordinator starts");
+    let mut builder = GraphBuilder::bare();
+    let scope = builder.add_scope(Scope::new(ScopeId::new(0)));
+    let start = builder.add_step("start", scope, RecoveryProbe::NAME);
+    let target = builder.add_step("target", scope, RecoveryProbe::NAME);
+    builder.mark_entry(start);
+    builder.link(start, target);
+    builder.node_mut(start).routing.groups[0].arms[0].transition = EdgeTransition::Restart;
+    let graph = builder.build();
+    let digest = coordinator
+        .register_graph(&graph)
+        .await
+        .expect("graph registers");
+    let result = coordinator
+        .run_root(digest, BTreeMap::new())
+        .await
+        .expect("the successor runs");
+    assert_eq!(result.final_execution.raw(), 1);
+    coordinator.finish().await;
+
+    // Model a crash right after the restart declared the successor, before
+    // the successor wrote anything.
+    let lifecycle = read_coordinator_log(&*testkit::read_run_dir(directory.path()).await)
+        .await
+        .expect("coordinator log decodes");
+    let mut prefix = Vec::new();
+    for record in lifecycle {
+        serde_json::to_writer(&mut prefix, &record).expect("record encodes");
+        prefix.push(b'\n');
+        if matches!(
+            record.body,
+            CoordinatorEvent::ExecutionDeclared { execution, .. } if execution.raw() == 1
+        ) {
+            break;
+        }
+    }
+    fs::write(directory.path().join("coordinator.jsonl"), prefix).expect("coordinator prefix");
+    let path = directory
+        .path()
+        .join("executions/0000000000000001/events.jsonl");
+    let events = fs::read_to_string(&path).expect("engine log");
+    let header = events.lines().next().expect("engine header");
+    fs::write(&path, format!("{header}\n")).expect("engine header only");
+
+    let mut coordinator = Coordinator::resume(
+        runtime.prepare_run(directory.path()),
+        Vec::new(),
+        CoordinatorOptions::default(),
+    )
+    .await
+    .expect("the coordinator resumes");
+    let result = coordinator
+        .run_root(digest, BTreeMap::new())
+        .await
+        .expect("the successor starts afresh");
+    assert_eq!(result.status, RunStatus::Success);
+    coordinator.finish().await;
+
+    assert_eq!(
+        *seen.0.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![false, false, true]
+    );
+}
+
+/// A run whose creation was cut short before it declared an execution ran
+/// nothing in the earlier process, so resuming it marks nothing recovered,
+/// not even a `loop_restart` successor.
+#[tokio::test]
+async fn a_resumed_run_that_never_declared_an_execution_is_not_marked_recovered() {
+    let directory = RunDir::new("coordinator-recovered-nothing");
+    let mut builder = GraphBuilder::bare();
+    let scope = builder.add_scope(Scope::new(ScopeId::new(0)));
+    let start = builder.add_step("start", scope, RecoveryProbe::NAME);
+    let target = builder.add_step("target", scope, RecoveryProbe::NAME);
+    builder.mark_entry(start);
+    builder.link(start, target);
+    builder.node_mut(start).routing.groups[0].arms[0].transition = EdgeTransition::Restart;
+    let graph = builder.build();
+    let digest = {
+        let key = RunKey::new("test");
+        let logs = RunDirStore::new(directory.path())
+            .open(&key, Access::Create {
+                owner: OwnerId::mint(),
+            })
+            .await
+            .expect("the run is created");
+        let mut store = CoordinatorStore::create(logs, key, Vec::new())
+            .await
+            .expect("store");
+        let (digest, _) = store.register_graph(&graph).await.expect("graph registers");
+        digest
+    };
+    let seen = Arc::new(SeenRecovery::default());
+    let runtime = Runtime::standard()
+        .step(RecoveryProbe)
+        .capability(seen.clone())
+        .options(RunOptions::new(directory.path()));
+    let mut coordinator = Coordinator::resume(
+        runtime.prepare_run(directory.path()),
+        Vec::new(),
+        CoordinatorOptions::default(),
+    )
+    .await
+    .expect("the coordinator resumes");
+    let result = coordinator
+        .run_root(digest, BTreeMap::new())
+        .await
+        .expect("the root starts");
+    assert_eq!(result.status, RunStatus::Success);
+    coordinator.finish().await;
+    assert_eq!(
+        *seen.0.lock().unwrap_or_else(PoisonError::into_inner),
+        vec![false, false],
+        "nor its successor, which follows only this process's work"
+    );
 }

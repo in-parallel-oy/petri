@@ -16,20 +16,23 @@ use std::time::{Duration, Instant};
 use std::{fs, future};
 
 use attractor_steps::acp::ENVELOPE_KIND;
+use attractor_steps::pebble::PebbleClient;
 use attractor_steps::register;
 use frontend_attractor::load;
-use runtime::driver::{EventObserver, ExecutionReport, ObserveError};
+use pebble_coding_agent::test_support::{ScriptedCall, scripted_client, text_response};
+use runtime::driver::{EventObserver, ExecutionReport, ObserveError, RecoveredRun};
 use runtime::engine::{EngineState, Event, EventLog, EventRecord};
 use runtime::executor::{
     AcquireContext, EnvError, EnvHandle, Executor, MapSecrets, ReleaseReport, Retention,
     ScopeOutcome, ScopeSpec, SpawnEnv, SpawnTarget,
 };
 use runtime::frontend::{CompileInputs, NoFiles};
-use runtime::ir::{ExprOrValue, Graph, RunStatus, StepEvent, Value};
+use runtime::ir::{CancelScopeId, ExprOrValue, Graph, RunStatus, StepEvent, Value};
 use runtime::{RunOptions, Runtime};
 use serde_json::json;
 use smol_str::SmolStr;
 use testkit::{RunDir, backend_event, log_lines, output_of, status_of};
+use tokio::time::{sleep, timeout};
 
 /// The scripted agent, copied from the test data to where a run can execute
 /// it.
@@ -1107,4 +1110,287 @@ async fn a_spawn_that_never_finishes_fails_within_the_nodes_timeout() {
         took < Duration::from_secs(20),
         "a outlived its timeout: {took:?}"
     );
+}
+
+/// A node that kept its session and crashed before it finished runs again
+/// from the log: the session it recorded already holds its turns, so the
+/// re-run node does not resume it but starts a new session from the
+/// preamble. The record names the agent as its program and arguments.
+#[tokio::test]
+async fn a_node_rerun_after_keeping_its_session_does_not_resume_it() {
+    let dir = RunDir::new("acp-thread-crash-after-keep");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    assert_eq!(report.status, RunStatus::Success);
+    let kept = of_kind(&report, "attractor.thread.acp_session");
+
+    // The log as a crash would leave it: `b` recorded the session it keeps,
+    // then the worker died before `b` finished.
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread.acp_session"
+                && value["node"] == "b"
+                && value["session"].is_string())
+        })
+        .expect("b keeps its session");
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    fs::remove_file(&resumed).expect("the first run's b resumed");
+
+    let (driver, info) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    assert!(!info.redispatched.is_empty(), "b runs again");
+    let report = driver.run().await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert!(!resumed.exists(), "the re-run b must not resume a session");
+    let b = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .rfind(|t| t["node"] == "b")
+        .expect("b's thread");
+    assert_eq!(b["reused"], false);
+    assert_eq!(b["fidelity"], "summary:high");
+    assert_eq!(
+        kept[1]["agent"],
+        json!(["python3", agent.to_str().expect("utf-8")])
+    );
+}
+
+/// A thread used by both backends: a node continues only the conversation
+/// its own backend holds, and only when no node of the other backend has
+/// used the thread since. Otherwise it reads `full` as `summary:high`.
+#[tokio::test]
+async fn a_thread_shared_by_both_backends_continues_only_its_own_conversation() {
+    let dir = RunDir::new("acp-thread-mixed-backends");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let (client, _provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("native one")),
+        ScriptedCall::response(text_response("native two")),
+    ]);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", default_model="test/model", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            n1 [prompt="One", fidelity="full", thread_id="t", backend="api"]
+            a [prompt="Two", fidelity="full", thread_id="t", backend="acp"]
+            n2 [prompt="Three", fidelity="full", thread_id="t", backend="api"]
+            c [prompt="Four", fidelity="full", thread_id="t", backend="acp"]
+            start -> n1 -> a -> n2 -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+        ],
+    );
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let threads = of_kind(&report, "attractor.thread");
+    let thread = |node: &str| {
+        threads
+            .iter()
+            .rfind(|t| t["node"] == node)
+            .unwrap_or_else(|| panic!("{node}'s thread"))
+            .clone()
+    };
+    for node in ["a", "n2", "c"] {
+        let t = thread(node);
+        assert_eq!(t["reused"], false, "{node}: {t}");
+        assert_eq!(t["fidelity"], "summary:high", "{node}: {t}");
+    }
+    assert!(!resumed.exists(), "c must not resume a's session");
+}
+
+/// A cancel while the node opens its session stops it there: the node is
+/// cancelled at once, not forced down once the driver's grace runs out.
+#[tokio::test]
+async fn a_cancel_while_the_session_opens_cancels_the_node() {
+    let dir = RunDir::new("acp-open-cancel");
+    let agent = scripted_agent(&dir);
+    let initialize = dir.path().join("initialize.json");
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            start -> a -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_SILENT_ON", "session/new"),
+            ("ACP_INITIALIZE_PARAMS", initialize.to_str().expect("utf-8")),
+        ],
+    );
+    let driver = runtime(&dir, MapSecrets::empty()).driver(graph);
+    let handle = driver.handle();
+    let run = tokio::spawn(driver.run());
+    let waited = Instant::now();
+    while !initialize.exists() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "the agent never started"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    handle.cancel(CancelScopeId::ROOT).await;
+    let cancelled = Instant::now();
+    let report = timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the run ends")
+        .expect("the driver finishes");
+    let took = cancelled.elapsed();
+    let output = output_of(&report, "a");
+    assert_eq!(
+        status_of(&report, "a").as_deref(),
+        Some("cancelled"),
+        "{output}"
+    );
+    assert!(
+        output.get("cancel_escalation").is_none(),
+        "the node was forced down: {output}"
+    );
+    assert!(took < Duration::from_secs(5), "the cancel took {took:?}");
+}
+
+/// An ACP node that fails loses the thread for the native backend too: the
+/// native node after it does not continue the conversation from before the
+/// failed node's turns, but reads `full` as `summary:high`.
+#[tokio::test]
+async fn a_failed_acp_node_loses_the_thread_for_a_native_node_after_it() {
+    let dir = RunDir::new("acp-thread-failed-mixed");
+    let (client, _provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("native one")),
+        ScriptedCall::response(text_response("native two")),
+    ]);
+    let missing = dir.path().join("missing_agent.py");
+    let graph = lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", default_model="test/model"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        n1 [prompt="One", fidelity="full", thread_id="t", backend="api"]
+        a [prompt="Two", fidelity="full", thread_id="t", backend="acp",
+           acp.command="python3 {}", max_retries=0, on_failure="succeed"]
+        n2 [prompt="Three", fidelity="full", thread_id="t", backend="api"]
+        start -> n1 -> a -> n2 -> exit
+    }}"#,
+        missing.display()
+    ));
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    let lost = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|t| t["node"] == "a")
+        .expect("a's record");
+    assert!(lost["session"].is_null(), "a failed: {lost}");
+    let n2 = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .rfind(|t| t["node"] == "n2")
+        .expect("n2's thread");
+    assert_eq!(n2["reused"], false, "{n2}");
+    assert_eq!(n2["fidelity"], "summary:high", "{n2}");
+}
+
+/// In a run recovered from storage, a thread the run's sessions and the
+/// execution's log have no record of may have been used by work an earlier
+/// process ran, so its first node reads `full` as `summary:high`; the next
+/// node on it continues what that node left in this process, on either
+/// backend.
+#[tokio::test]
+async fn a_recovered_run_starts_an_unrecorded_thread_from_a_summary_then_continues_it() {
+    let dir = RunDir::new("acp-thread-recovered");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let (client, _provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("native one")),
+        ScriptedCall::response(text_response("native two")),
+    ]);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", default_model="test/model", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            n1 [prompt="One", fidelity="full", thread_id="native", backend="api"]
+            n2 [prompt="Two", fidelity="full", thread_id="native", backend="api"]
+            a [prompt="Three", fidelity="full", thread_id="acp", backend="acp"]
+            b [prompt="Four", fidelity="full", thread_id="acp", backend="acp"]
+            start -> n1 -> n2 -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+        ],
+    );
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .capability(RecoveredRun)
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let threads = of_kind(&report, "attractor.thread");
+    let thread = |node: &str| {
+        threads
+            .iter()
+            .rfind(|t| t["node"] == node)
+            .unwrap_or_else(|| panic!("{node}'s thread"))
+            .clone()
+    };
+    for node in ["n1", "a"] {
+        let t = thread(node);
+        assert_eq!(t["reused"], false, "{node}: {t}");
+        assert_eq!(t["fidelity"], "summary:high", "{node}: {t}");
+    }
+    for node in ["n2", "b"] {
+        let t = thread(node);
+        assert_eq!(t["reused"], true, "{node}: {t}");
+        assert_eq!(t["fidelity"], "full", "{node}: {t}");
+    }
+    assert!(resumed.exists(), "b resumes a's session");
 }
