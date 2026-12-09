@@ -636,11 +636,25 @@ impl AgentStep {
                 }
             }
         }
+        // A session claimed untouched and not held is recorded held, with
+        // the claim's identity, if the agent says so while the node opens it.
+        let held_record = claimed_untouched.as_ref().and_then(|thread| {
+            Some(untouched_session_event(
+                ctx.firing,
+                ctx.attempt,
+                &config.node,
+                thread,
+                acp_agent.as_deref()?,
+                acp_resume.as_deref()?,
+                true,
+            ))
+        });
         let acp = AcpOpen {
             resume: acp_resume.as_deref(),
             held: acp_held,
             deadline,
             deferred,
+            held_record,
         };
         let open = Box::pin(Session::open(&config, ctx, resume, acp));
         let opened = open.await;

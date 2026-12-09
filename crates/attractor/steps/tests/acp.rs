@@ -632,17 +632,21 @@ async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
         .collect();
     // Each node claims the thread before it opens a session: `a`, with
     // nothing to resume, records the loss; `b` records the session it
-    // resumes as untouched, then the loss once it is open and before its
-    // first prompt. Each then records the session it keeps.
+    // resumes as untouched, records it held when the agent first says so,
+    // then the loss once it is open and before its first prompt. Each then
+    // records the session it keeps.
     assert_eq!(kept, [
         json!(["a", "t", null]),
         json!(["a", "t", first]),
         json!(["b", "t", first]),
+        json!(["b", "t", first]),
         json!(["b", "t", null]),
         json!(["b", "t", first]),
     ]);
-    let claim = &of_kind(&report, "attractor.thread.acp_session")[2];
-    assert_eq!(claim["untouched"], json!(true), "{claim}");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    assert_eq!(records[2]["untouched"], json!(true), "{}", records[2]);
+    assert_eq!(records[2]["held"], json!(false), "{}", records[2]);
+    assert_eq!(records[3]["held"], json!(true), "{}", records[3]);
     let logs = log_lines(&report);
     assert!(
         logs.iter().any(|line| line.contains("is still held")),
@@ -1445,8 +1449,9 @@ async fn a_retry_after_a_held_session_asks_for_it_again() {
         .iter()
         .filter(|r| r["node"] == "b" && r["held"] == json!(true) && !r["session"].is_null())
         .collect();
-    // Each attempt keeps it held; the retry's claim names it held too.
-    assert_eq!(kept.len(), 3, "each attempt keeps a's session: {records:?}");
+    // The first attempt records it held when the agent first says so, then
+    // keeps it held; the retry's claim names it held, and it keeps it held.
+    assert_eq!(kept.len(), 4, "each attempt keeps a's session: {records:?}");
     assert!(
         records
             .iter()
@@ -1648,12 +1653,23 @@ async fn any_failure_to_open_a_held_session_keeps_it_for_the_next_node() {
     assert_eq!(session_of_turn(&report, "d"), first);
 }
 
-/// A run store that refuses to write one node's claim on a thread, or,
-/// with `opened`, the loss it records once its session is open.
+/// A run store that refuses to write one node's first thread record that
+/// `refuses` picks: its claim, the loss it records once its session is
+/// open, or the record that its session is held.
 struct RefusingClaimOf {
-    node:   &'static str,
-    opened: bool,
-    claim:  Mutex<Option<u64>>,
+    node:    &'static str,
+    refuses: fn(&Value) -> bool,
+    claim:   Mutex<Option<u64>>,
+}
+
+impl RefusingClaimOf {
+    fn new(node: &'static str, refuses: fn(&Value) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            node,
+            refuses,
+            claim: Mutex::new(None),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -1665,7 +1681,7 @@ impl EventObserver for RefusingClaimOf {
         } = &record.event
             && value["kind"] == "attractor.thread.acp_session"
             && value["node"] == self.node
-            && (!self.opened || value["session"].is_null())
+            && (self.refuses)(value)
         {
             let mut claim = self.claim.lock().expect("lock");
             if claim.is_none() {
@@ -1727,11 +1743,7 @@ async fn a_claim_not_written_keeps_a_held_session() {
     let dir = RunDir::new("acp-thread-held-claim");
     let graph = held_graph(&dir);
     let report = runtime(&dir, MapSecrets::empty())
-        .observe(Arc::new(RefusingClaimOf {
-            node:   "c",
-            opened: false,
-            claim:  Mutex::new(None),
-        }))
+        .observe(RefusingClaimOf::new("c", |_| true))
         .run(graph)
         .await
         .expect("replay is byte-identical");
@@ -1963,10 +1975,8 @@ async fn an_opened_session_not_recorded_stays_on_the_thread() {
     node_config(&mut graph, "c")["acp"]["config"]["env"]["ACP_PROMPT_RECORD"] =
         json!(prompted.to_str().expect("utf-8"));
     let report = runtime(&dir, MapSecrets::empty())
-        .observe(Arc::new(RefusingClaimOf {
-            node:   "c",
-            opened: true,
-            claim:  Mutex::new(None),
+        .observe(RefusingClaimOf::new("c", |value| {
+            value["session"].is_null()
         }))
         .run(graph)
         .await
@@ -2059,4 +2069,105 @@ async fn a_crash_during_a_held_wait_still_resumes_the_session() {
     assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
     assert_eq!(session_of_turn(&report, "c"), first);
     assert_eq!(session_of_turn(&report, "d"), first);
+}
+
+/// The first time the agent says a session is held while a node opens it,
+/// the node records that, acknowledged, before it waits: a run that crashes
+/// during the wait resumes the session as held, so the re-run node fails on
+/// another refusal rather than start a new session.
+#[tokio::test]
+async fn a_crash_during_a_first_held_wait_resumes_the_session_as_held() {
+    let dir = RunDir::new("acp-thread-first-held-crash");
+    let graph = held_graph(&dir);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let b: Vec<_> = records.iter().filter(|r| r["node"] == "b").collect();
+    assert_eq!(b[0]["held"], json!(false), "{records:?}");
+    assert_eq!(b[1]["held"], json!(true), "b records it held: {records:?}");
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread.acp_session"
+                && value["node"] == "b"
+                && value["held"] == json!(true))
+        })
+        .expect("b records the session held");
+    // The record is `b`'s, written while it waits: before `b` records how
+    // its thread resolved, which it does once it gives up.
+    let resolved = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread" && value["node"] == "b")
+        })
+        .expect("b resolves its thread");
+    assert!(
+        cut < resolved,
+        "b records the session held before it gives up"
+    );
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    // The re-run `b`'s agent refuses the session for another reason: only
+    // the held record keeps it from starting a new session.
+    let mut resumed = graph;
+    let script = scripted_agent(&dir);
+    node_config(&mut resumed, "b")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script.to_str().expect("utf-8")],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
+    let (driver, _) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(resumed, truncated)
+        .expect("resumes");
+    let report = driver.run().await;
+    let output = output_of(&report, "b");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("after saying it was still held")),
+        "the re-run b refuses on its held record, not a held answer: {output}"
+    );
+    assert_eq!(session_of_turn(&report, "c"), first);
+    assert_eq!(session_of_turn(&report, "d"), first);
+}
+
+/// A node that cannot record that the session it opens is held fails
+/// rather than wait for it, and the thread keeps the session.
+#[tokio::test]
+async fn a_held_session_not_recorded_held_fails_without_waiting() {
+    let dir = RunDir::new("acp-thread-first-held-refused");
+    let graph = held_graph(&dir);
+    let report = runtime(&dir, MapSecrets::empty())
+        .observe(RefusingClaimOf::new("b", |value| {
+            value["held"] == json!(true)
+        }))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    let output = output_of(&report, "b");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("could not be recorded before waiting")),
+        "{output}"
+    );
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "c"), session_of_turn(&report, "a"));
 }
