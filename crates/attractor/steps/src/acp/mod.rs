@@ -75,8 +75,9 @@ mod command;
 mod hooks;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::mem;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use executor::{
     EnvError, ExitStatus, LineStream, Masker, ProcessHandle, ProcessSpec, Sig, StdinWriter,
@@ -141,6 +142,13 @@ pub enum AcpError {
     },
     #[error("the turn ended with stop reason `{0}`")]
     StopReason(String),
+    /// The agent still held the session to resume when the node's timeout
+    /// ran out.
+    #[error(
+        "the agent still held session `{session}` when the node's timeout ran out \
+         ({waited_ms}ms after it first said so)"
+    )]
+    HeldPastTimeout { session: String, waited_ms: u64 },
     #[error("cancelled")]
     Cancelled,
 }
@@ -184,6 +192,9 @@ pub struct Client {
     opened:       Option<Opened>,
     exited:       bool,
     exit_grace:   Duration,
+    /// How long opening the session took, which the first turn's deadline
+    /// is charged with.
+    opening:      Duration,
     stderr_tail:  String,
     hooks:        Option<Arc<AcpHooks>>,
     /// The envelope sequence, per connection.
@@ -249,6 +260,7 @@ impl Client {
             opened: None,
             exited: false,
             exit_grace: env.grace(),
+            opening: Duration::ZERO,
             stderr_tail: String::new(),
             hooks: None,
             seq: 0,
@@ -287,6 +299,17 @@ impl Client {
     }
 
     /// The root session, once one is open.
+    /// Record how long opening the session took.
+    pub fn opened_in(&mut self, opening: Duration) {
+        self.opening = opening;
+    }
+
+    /// The time opening the session took, once: the first turn's deadline
+    /// is charged with it, later turns are not.
+    pub fn take_opening(&mut self) -> Duration {
+        mem::take(&mut self.opening)
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -696,11 +719,14 @@ impl Client {
     /// authenticated with the API-key method it advertised (the key is in
     /// its environment), then asked again.
     /// `subagents` offers the agent native sub-agent sessions.
+    /// `deadline` is when the node's timeout runs out: waiting for a held
+    /// session stops there.
     pub async fn open_session(
         &mut self,
         cwd: &str,
         subagents: bool,
         resume: Option<&str>,
+        deadline: Option<Instant>,
     ) -> Result<(), AcpError> {
         let mut scratch = Turn::default();
         let id = self
@@ -714,7 +740,7 @@ impl Client {
             .unwrap_or_default();
         if let Some(session) = resume {
             if resumable(&initialized) {
-                if self.resume_session(cwd, session).await? {
+                if self.resume_session(cwd, session, deadline).await? {
                     return Ok(());
                 }
             } else {
@@ -740,8 +766,15 @@ impl Client {
     /// `session/resume` of `session`: `true` once the agent resumed it,
     /// `false` when it refuses, which the client logs. A session the agent
     /// says is still held ([`SESSION_HELD`]) is asked for again every
-    /// [`SESSION_HELD_RETRY`], for up to [`SESSION_HELD_WAIT`].
-    async fn resume_session(&mut self, cwd: &str, session: &str) -> Result<bool, AcpError> {
+    /// [`SESSION_HELD_RETRY`], for up to [`SESSION_HELD_WAIT`] and never past
+    /// `deadline`, the node's timeout: a session still held then fails the
+    /// node as a turn that outlives the timeout does.
+    async fn resume_session(
+        &mut self,
+        cwd: &str,
+        session: &str,
+        deadline: Option<Instant>,
+    ) -> Result<bool, AcpError> {
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
         let mut waited = Duration::ZERO;
         loop {
@@ -755,6 +788,14 @@ impl Client {
                     reason: Some(reason),
                     ..
                 }) if reason == SESSION_HELD && waited < SESSION_HELD_WAIT => {
+                    if deadline
+                        .is_some_and(|deadline| Instant::now() + SESSION_HELD_RETRY > deadline)
+                    {
+                        return Err(AcpError::HeldPastTimeout {
+                            session:   session.to_owned(),
+                            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                        });
+                    }
                     if waited.is_zero() {
                         self.log_line(format!(
                             "session `{session}` is still held by the agent's earlier process; \

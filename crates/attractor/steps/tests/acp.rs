@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use attractor_steps::acp::ENVELOPE_KIND;
 use attractor_steps::register;
@@ -842,4 +842,53 @@ async fn a_run_resumed_after_a_crash_mid_node_does_not_resume_the_session() {
         .expect("b's thread");
     assert_eq!(b["reused"], false);
     assert_eq!(b["fidelity"], "summary:high");
+}
+
+/// Waiting for a session the agent still holds counts against the node's
+/// timeout: a node whose timeout runs out while the session is held fails
+/// as a turn that outlives it does, well before the minute a held session
+/// is otherwise waited for.
+#[tokio::test]
+async fn a_held_session_is_waited_for_no_longer_than_the_nodes_timeout() {
+    let dir = RunDir::new("acp-thread-held-timeout");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="exit"]
+            start -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let started = Instant::now();
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    let took = started.elapsed();
+    assert_eq!(status_of(&report, "b").as_deref(), Some("failure"));
+    let output = output_of(&report, "b");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"].as_str().is_some_and(
+            |reason| reason.contains("still held") && reason.contains("timeout ran out")
+        ),
+        "{output}"
+    );
+    assert!(
+        took < Duration::from_secs(20),
+        "b waited past its timeout: {took:?}"
+    );
 }
