@@ -324,6 +324,14 @@ impl Session {
             }
         }
     }
+    /// Values the host delivered after the session opened and before its
+    /// first turn, for that turn. A native session takes them as it runs.
+    pub(crate) fn defer(&mut self, values: Vec<Value>) {
+        if let Self::Acp(client) = self {
+            client.defer(values);
+        }
+    }
+
     /// The ACP agent's root session and how it was opened. A native session
     /// has none.
     pub(crate) fn acp_session(&self) -> Option<(&str, Opened)> {
