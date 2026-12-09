@@ -124,6 +124,28 @@ const SESSION_HELD: &str = "thread_active_writer";
 const SESSION_HELD_WAIT: Duration = Duration::from_secs(60);
 const SESSION_HELD_RETRY: Duration = Duration::from_secs(2);
 
+/// What a node does when the agent says the session to resume is still
+/// held, having waited `waited` so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldNext {
+    /// Ask again after [`SESSION_HELD_RETRY`].
+    Retry,
+    /// The node's timeout runs out before the next ask.
+    PastTimeout,
+    /// The node has asked for [`SESSION_HELD_WAIT`] already.
+    PastWait,
+}
+
+fn held_next(waited: Duration, now: Instant, deadline: Option<Instant>) -> HeldNext {
+    if deadline.is_some_and(|deadline| now + SESSION_HELD_RETRY > deadline) {
+        HeldNext::PastTimeout
+    } else if waited >= SESSION_HELD_WAIT {
+        HeldNext::PastWait
+    } else {
+        HeldNext::Retry
+    }
+}
+
 /// Why a turn did not complete.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcpError {
@@ -148,6 +170,23 @@ pub enum AcpError {
          ({waited_ms}ms after it first said so)"
     )]
     HeldPastTimeout { session: String, waited_ms: u64 },
+    /// The agent still held the session to resume once the node had asked
+    /// for it again for [`SESSION_HELD_WAIT`]. The node does not start a new
+    /// session meanwhile: the earlier one may still be moving.
+    #[error(
+        "the agent did not let go of session `{session}` while the node asked for it again \
+         for {waited_ms}ms"
+    )]
+    HeldPastWait { session: String, waited_ms: u64 },
+    /// The agent refused the session to resume for another reason once it
+    /// had said the session was held, in this node or an earlier one. That
+    /// is no sign the session was let go, so the node does not start a new
+    /// one.
+    #[error(
+        "the agent refused session `{session}` ({message}) after saying it was still held; the \
+         node does not start a new session while the earlier one may still be moving"
+    )]
+    RefusedWhileHeld { session: String, message: String },
     /// Starting the agent or opening its session outlived the node's
     /// timeout.
     #[error("starting the agent or opening its session outlived the node's timeout ({0}ms)")]
@@ -209,6 +248,9 @@ pub struct Client {
     auth_methods: Vec<Value>,
     /// The tool calls the agent named, by id.
     tools:        BTreeMap<String, ToolCall>,
+    /// Whether the agent said the session to resume was still held: from
+    /// then on, opening fails rather than start a new session.
+    held:         bool,
     /// The tokens the session's turns used, from the session usage
     /// extension.
     usage:        Usage,
@@ -273,6 +315,7 @@ impl Client {
             seq: 0,
             auth_methods: Vec::new(),
             tools: BTreeMap::new(),
+            held: false,
             usage: Usage::default(),
             cost: None,
             context: None,
@@ -762,6 +805,11 @@ impl Client {
                 if self.resume_session(cwd, session, deadline).await? {
                     return Ok(());
                 }
+            } else if self.held {
+                return Err(AcpError::RefusedWhileHeld {
+                    session: session.to_owned(),
+                    message: "it does not advertise `session/resume`".to_owned(),
+                });
             } else {
                 self.log_line(
                     "the agent does not advertise `session/resume`; this node starts a new session"
@@ -787,7 +835,8 @@ impl Client {
     /// says is still held ([`SESSION_HELD`]) is asked for again every
     /// [`SESSION_HELD_RETRY`], for up to [`SESSION_HELD_WAIT`] and never past
     /// `deadline`, the node's timeout: a session still held then fails the
-    /// node as a turn that outlives the timeout does.
+    /// node as a turn that outlives the timeout does, rather than starting a
+    /// new session the earlier one may still be moving.
     async fn resume_session(
         &mut self,
         cwd: &str,
@@ -806,14 +855,18 @@ impl Client {
                 Err(AcpError::Rejected {
                     reason: Some(reason),
                     ..
-                }) if reason == SESSION_HELD && waited < SESSION_HELD_WAIT => {
-                    if deadline
-                        .is_some_and(|deadline| Instant::now() + SESSION_HELD_RETRY > deadline)
-                    {
-                        return Err(AcpError::HeldPastTimeout {
-                            session:   session.to_owned(),
-                            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                        });
+                }) if reason == SESSION_HELD => {
+                    self.held = true;
+                    let session = session.to_owned();
+                    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+                    match held_next(waited, Instant::now(), deadline) {
+                        HeldNext::Retry => {}
+                        HeldNext::PastTimeout => {
+                            return Err(AcpError::HeldPastTimeout { session, waited_ms });
+                        }
+                        HeldNext::PastWait => {
+                            return Err(AcpError::HeldPastWait { session, waited_ms });
+                        }
                     }
                     if waited.is_zero() {
                         self.log_line(format!(
@@ -826,6 +879,16 @@ impl Client {
                     time::sleep(SESSION_HELD_RETRY).await;
                     waited += SESSION_HELD_RETRY;
                 }
+                // A refusal once the agent said the session was held, here
+                // or in an earlier node, is no sign it was let go: the node
+                // fails rather than start a new one the earlier one may
+                // still be moving.
+                Err(AcpError::Rejected { message, .. }) if self.held => {
+                    return Err(AcpError::RefusedWhileHeld {
+                        session: session.to_owned(),
+                        message,
+                    });
+                }
                 Err(AcpError::Rejected { message, .. }) => {
                     self.log_line(format!(
                         "the agent could not resume session `{session}` ({message}); this node \
@@ -837,6 +900,18 @@ impl Client {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// Whether the agent said the session the node was to resume was still
+    /// held, so the node never touched it.
+    pub fn was_held(&self) -> bool {
+        self.held
+    }
+
+    /// The session to resume was still held when an earlier node gave up on
+    /// it: opening never falls back to a new session.
+    pub fn resuming_held(&mut self) {
+        self.held = true;
     }
 
     /// One session-opening request. An `auth_required` answer authenticates
@@ -1170,6 +1245,33 @@ fn steer_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_session_is_asked_for_again_until_the_wait_or_the_timeout_runs_out() {
+        let now = Instant::now();
+        let ask = |waited, deadline| held_next(waited, now, deadline);
+        assert_eq!(ask(Duration::ZERO, None), HeldNext::Retry);
+        assert_eq!(
+            ask(
+                SESSION_HELD_WAIT
+                    .checked_sub(SESSION_HELD_RETRY)
+                    .expect("the retry fits in the wait"),
+                None
+            ),
+            HeldNext::Retry
+        );
+        assert_eq!(ask(SESSION_HELD_WAIT, None), HeldNext::PastWait);
+        assert_eq!(
+            ask(SESSION_HELD_WAIT + SESSION_HELD_RETRY, None),
+            HeldNext::PastWait
+        );
+        let soon = now + SESSION_HELD_RETRY / 2;
+        assert_eq!(ask(Duration::ZERO, Some(soon)), HeldNext::PastTimeout);
+        assert_eq!(ask(SESSION_HELD_WAIT, Some(soon)), HeldNext::PastTimeout);
+        let later = now + SESSION_HELD_WAIT * 2;
+        assert_eq!(ask(Duration::ZERO, Some(later)), HeldNext::Retry);
+        assert_eq!(ask(SESSION_HELD_WAIT, Some(later)), HeldNext::PastWait);
+    }
 
     #[test]
     fn the_api_key_method_is_the_marked_one_else_the_named_one() {

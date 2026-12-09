@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, future};
 
@@ -1393,4 +1393,416 @@ async fn a_recovered_run_starts_an_unrecorded_thread_from_a_summary_then_continu
         assert_eq!(t["fidelity"], "full", "{node}: {t}");
     }
     assert!(resumed.exists(), "b resumes a's session");
+}
+
+/// A node that gives up waiting for a session the agent still holds never
+/// touched it, so the thread keeps it: the node's retry asks for the same
+/// session again instead of starting a new one while the earlier one may
+/// still be moving, and the record says the session was left untouched.
+#[tokio::test]
+async fn a_retry_after_a_held_session_asks_for_it_again() {
+    let dir = RunDir::new("acp-thread-held-retry");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=1, on_failure="exit"]
+            start -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        status_of(&report, "b").as_deref(),
+        Some("failure"),
+        "{}",
+        output_of(&report, "b")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let kept: Vec<_> = records
+        .iter()
+        .filter(|r| r["node"] == "b" && !r["session"].is_null())
+        .collect();
+    assert_eq!(kept.len(), 2, "each attempt keeps a's session: {records:?}");
+    for record in kept {
+        assert_eq!(record["session"], json!(first), "{record}");
+        assert_eq!(record["untouched"], json!(true), "{record}");
+    }
+}
+
+/// A session the agent refuses for another reason once it said the session
+/// was held may still be held, so the node fails rather than start a new
+/// session, and the thread keeps the session for the next node, which asks
+/// for it again.
+#[tokio::test]
+async fn a_refusal_after_a_held_one_fails_the_node_and_keeps_the_session() {
+    let dir = RunDir::new("acp-thread-held-then-refused");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            start -> a -> b -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1"),
+            ("ACP_RESUME_REFUSE", "1"),
+        ],
+    );
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    for node in ["b", "c"] {
+        let last = records
+            .iter()
+            .rfind(|r| r["node"] == node)
+            .unwrap_or_else(|| panic!("{node}'s record: {records:?}"));
+        assert_eq!(last["session"], json!(first), "{node}: {last}");
+        assert_eq!(last["untouched"], json!(true), "{node}: {last}");
+    }
+}
+
+/// The next node remembers that the agent said the thread's session was
+/// held: refused for another reason the first time it asks, it fails rather
+/// than start a new session, and the thread keeps the session.
+#[tokio::test]
+async fn the_next_node_after_a_held_session_does_not_start_a_new_one_when_refused() {
+    let dir = RunDir::new("acp-thread-held-next-refused");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            start -> a -> b -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let script = agent.to_str().expect("utf-8");
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("retry_requested"),
+        "{}",
+        output_of(&report, "c")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let c = records
+        .iter()
+        .rfind(|r| r["node"] == "c")
+        .unwrap_or_else(|| panic!("c's record: {records:?}"));
+    assert_eq!(c["session"], json!(first), "{c}");
+    assert_eq!(c["untouched"], json!(true), "{c}");
+}
+
+/// A cancel while the node waits for a held session loses the thread, as
+/// any cancelled node does.
+#[tokio::test]
+async fn a_cancel_during_a_held_wait_loses_the_thread() {
+    let dir = RunDir::new("acp-thread-held-cancel");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_HELD", "1000"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let driver = runtime(&dir, MapSecrets::empty()).driver(graph);
+    let handle = driver.handle();
+    let run = tokio::spawn(driver.run());
+    let waited = Instant::now();
+    while !resumed.exists() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "b never asked for the session"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    handle.cancel(CancelScopeId::ROOT).await;
+    let report = timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the run ends")
+        .expect("the driver finishes");
+    assert_eq!(status_of(&report, "b").as_deref(), Some("cancelled"));
+    let b = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|r| r["node"] == "b")
+        .expect("b's record");
+    assert!(b["session"].is_null(), "{b}");
+}
+
+/// A node that fails to open a held session in a way unrelated to the hold
+/// (a secret it cannot resolve) still leaves the session on the thread, and
+/// the node after it resumes it once the agent lets go.
+#[tokio::test]
+async fn any_failure_to_open_a_held_session_keeps_it_for_the_next_node() {
+    let dir = RunDir::new("acp-thread-held-secret");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            d [prompt="Fourth", fidelity="full", thread_id="t"]
+            start -> a -> b -> c -> d -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let script = agent.to_str().expect("utf-8");
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "AGENT_KEY": { "$secret": "NOT_THERE" } },
+    }});
+    node_config(&mut graph, "d")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "ACP_RESUME_HELD": "0" },
+    }});
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("secret_unavailable")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let c = records
+        .iter()
+        .rfind(|r| r["node"] == "c")
+        .unwrap_or_else(|| panic!("c's record: {records:?}"));
+    assert_eq!(c["session"], json!(first), "{c}");
+    assert_eq!(c["untouched"], json!(true), "{c}");
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), first);
+}
+
+/// A run store that refuses to write one node's claim on a thread.
+struct RefusingClaimOf {
+    node:  &'static str,
+    claim: Mutex<Option<u64>>,
+}
+
+#[async_trait::async_trait]
+impl EventObserver for RefusingClaimOf {
+    fn on_record(&self, record: &EventRecord, _recorded_at: u64, _state: &EngineState) {
+        if let Event::StepProgressRecorded {
+            ev: StepEvent::Custom(value),
+            ..
+        } = &record.event
+            && value["kind"] == "attractor.thread.acp_session"
+            && value["node"] == self.node
+            && value["session"].is_null()
+        {
+            *self.claim.lock().expect("lock") = Some(record.seq);
+        }
+    }
+
+    async fn durable(&self, seq: u64) -> Result<(), ObserveError> {
+        if *self.claim.lock().expect("lock") == Some(seq) {
+            return Err(ObserveError::new("refusing-claim", "the write failed"));
+        }
+        Ok(())
+    }
+}
+
+/// The graph of the held-session tests: `b` gives up on a session the agent
+/// still holds, and `c` and `d` follow it on the thread, `d` once the agent
+/// lets go.
+fn held_graph(dir: &RunDir) -> Graph {
+    let agent = scripted_agent(dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            d [prompt="Fourth", fidelity="full", thread_id="t"]
+            start -> a -> b -> c -> d -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let script = agent.to_str().expect("utf-8");
+    for node in ["c", "d"] {
+        node_config(&mut graph, node)["acp"] = json!({ "config": {
+            "command": "python3",
+            "args": [script],
+            "env": { "ACP_RESUME_HELD": "0" },
+        }});
+    }
+    graph
+}
+
+/// A node whose claim on a held session's thread cannot be written fails
+/// without touching the session, so the thread keeps it.
+#[tokio::test]
+async fn a_claim_not_written_keeps_a_held_session() {
+    let dir = RunDir::new("acp-thread-held-claim");
+    let graph = held_graph(&dir);
+    let report = runtime(&dir, MapSecrets::empty())
+        .observe(Arc::new(RefusingClaimOf {
+            node:  "c",
+            claim: Mutex::new(None),
+        }))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert!(
+        output_of(&report, "c")["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("could not be recorded as taken")),
+        "{}",
+        output_of(&report, "c")
+    );
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), session_of_turn(&report, "a"));
+}
+
+/// A run resumed after a crash that follows a node's giving up on a held
+/// session still resumes that session.
+#[tokio::test]
+async fn a_held_session_is_resumed_after_a_crash() {
+    let dir = RunDir::new("acp-thread-held-crash");
+    let graph = held_graph(&dir);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    let first = session_of_turn(&report, "a");
+    let log = &report.state.log;
+    let cut = log
+        .records()
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::StepProgressRecorded {
+                ev: StepEvent::Custom(value), ..
+            } if value["kind"] == "attractor.thread.acp_session"
+                && value["node"] == "b"
+                && value["untouched"] == json!(true))
+        })
+        .expect("b keeps the held session");
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    // After the crash `c`'s agent refuses the session for another reason:
+    // the session is still held, so `c` fails rather than start a new one,
+    // and `d` resumes it.
+    let script = scripted_agent(&dir);
+    let mut graph = graph;
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script.to_str().expect("utf-8")],
+        "env": { "ACP_RESUME_HELD": "0", "ACP_RESUME_REFUSE": "1" },
+    }});
+    let (driver, _) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    let report = driver.run().await;
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("retry_requested"),
+        "{}",
+        output_of(&report, "c")
+    );
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), first);
+}
+
+/// A node that fails before it claims a held session's thread (a command
+/// that does not parse, a config it rejects) leaves the session there.
+#[tokio::test]
+async fn a_node_failing_before_its_claim_leaves_a_held_session() {
+    for (broken, class) in [
+        ("a command that does not parse", "acp_unconfigured"),
+        ("too many output retries", "bad_config"),
+        ("restricted permissions", "unsupported_permissions"),
+    ] {
+        let dir = RunDir::new("acp-thread-held-early");
+        let mut graph = held_graph(&dir);
+        let c = node_config(&mut graph, "c");
+        match class {
+            "acp_unconfigured" => {
+                c["acp"] = json!({ "config": { "command": "python3", "args": "not a list" } });
+            }
+            "bad_config" => c["output_retries"] = json!(1000),
+            _ => c["permissions"] = json!("read-only"),
+        }
+        let report = run(&dir, graph, MapSecrets::empty()).await;
+        assert_eq!(
+            output_of(&report, "c")["failure_class"],
+            json!(class),
+            "{broken}: {}",
+            output_of(&report, "c")
+        );
+        assert_eq!(
+            status_of(&report, "d").as_deref(),
+            Some("success"),
+            "{broken}"
+        );
+        assert_eq!(
+            session_of_turn(&report, "d"),
+            session_of_turn(&report, "a"),
+            "{broken}"
+        );
+    }
 }
