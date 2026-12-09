@@ -645,7 +645,10 @@ keeps only the agent's root session id and the agent command (program and
 arguments) that owns it. A later ACP node at effective `full` on the thread
 running the same command opens the session with `session/resume` when the
 agent advertises `sessionCapabilities.resume`; `session/resume` replays
-nothing, so the earlier conversation is not recorded again. A node running
+nothing, so the earlier conversation is not recorded again. A session the
+agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
+its shared app-server keeps a session for a few seconds after the process
+that held it exits) is asked for again every 2 seconds for up to a minute. A node running
 another command starts a new session and says so. An agent that does not
 advertise resuming, or refuses the session, gets a new session and the node
 reads `full` as `summary:high`, as for any lost conversation. A failed node

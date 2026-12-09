@@ -113,6 +113,17 @@ pub const ENVELOPE_KIND: &str = "acp";
 /// The JSON-RPC error code ACP reserves for `auth_required`.
 const AUTH_REQUIRED: i64 = -32000;
 
+/// The `data.reason` codex-acp gives a `session/resume` it refuses because
+/// the session is still held: Codex's shared app-server keeps a thread's
+/// writer for a few seconds after the process that held it exits, so the
+/// next node, started at once, finds its session still taken.
+const SESSION_HELD: &str = "thread_active_writer";
+
+/// How long a node waits for a held session to be let go, and how often it
+/// asks again.
+const SESSION_HELD_WAIT: Duration = Duration::from_secs(60);
+const SESSION_HELD_RETRY: Duration = Duration::from_secs(2);
+
 /// Why a turn did not complete.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AcpError {
@@ -125,6 +136,8 @@ pub enum AcpError {
         method:  String,
         message: String,
         code:    Option<i64>,
+        /// The error's `data.reason`, when the agent gave one.
+        reason:  Option<String>,
     },
     #[error("the turn ended with stop reason `{0}`")]
     StopReason(String),
@@ -701,21 +714,8 @@ impl Client {
             .unwrap_or_default();
         if let Some(session) = resume {
             if resumable(&initialized) {
-                let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
-                match self.session_request("session/resume", params).await {
-                    Ok(_) => {
-                        self.session_id = Some(session.to_owned());
-                        self.opened = Some(Opened::Resumed);
-                        return Ok(());
-                    }
-                    Err(AcpError::Rejected { message, .. }) => {
-                        self.log_line(format!(
-                            "the agent could not resume session `{session}` ({message}); this \
-                             node starts a new session"
-                        ))
-                        .await;
-                    }
-                    Err(other) => return Err(other),
+                if self.resume_session(cwd, session).await? {
+                    return Ok(());
                 }
             } else {
                 self.log_line(
@@ -737,6 +737,48 @@ impl Client {
         Ok(())
     }
 
+    /// `session/resume` of `session`: `true` once the agent resumed it,
+    /// `false` when it refuses, which the client logs. A session the agent
+    /// says is still held ([`SESSION_HELD`]) is asked for again every
+    /// [`SESSION_HELD_RETRY`], for up to [`SESSION_HELD_WAIT`].
+    async fn resume_session(&mut self, cwd: &str, session: &str) -> Result<bool, AcpError> {
+        let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": [] });
+        let mut waited = Duration::ZERO;
+        loop {
+            match self.session_request("session/resume", params.clone()).await {
+                Ok(_) => {
+                    self.session_id = Some(session.to_owned());
+                    self.opened = Some(Opened::Resumed);
+                    return Ok(true);
+                }
+                Err(AcpError::Rejected {
+                    reason: Some(reason),
+                    ..
+                }) if reason == SESSION_HELD && waited < SESSION_HELD_WAIT => {
+                    if waited.is_zero() {
+                        self.log_line(format!(
+                            "session `{session}` is still held by the agent's earlier process; \
+                             waiting up to {}s for it to be let go",
+                            SESSION_HELD_WAIT.as_secs()
+                        ))
+                        .await;
+                    }
+                    time::sleep(SESSION_HELD_RETRY).await;
+                    waited += SESSION_HELD_RETRY;
+                }
+                Err(AcpError::Rejected { message, .. }) => {
+                    self.log_line(format!(
+                        "the agent could not resume session `{session}` ({message}); this node \
+                         starts a new session"
+                    ))
+                    .await;
+                    return Ok(false);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+    }
+
     /// One session-opening request. An `auth_required` answer authenticates
     /// with the agent's API-key method and asks once more.
     async fn session_request(&mut self, method: &str, params: Value) -> Result<Value, AcpError> {
@@ -756,6 +798,7 @@ impl Client {
                              API-key method)"
                         ),
                         code:    Some(AUTH_REQUIRED),
+                        reason:  None,
                     });
                 };
                 self.log_line(format!("authenticating with the agent's `{auth}` method"))
@@ -1010,6 +1053,10 @@ fn rejected(method: &str, error: &Value) -> AcpError {
             .unwrap_or("unknown error")
             .to_string(),
         code:    error.get("code").and_then(Value::as_i64),
+        reason:  error
+            .pointer("/data/reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 

@@ -28,6 +28,9 @@
 #
 # In `resume` mode, ACP_RESUMABLE=1 advertises `sessionCapabilities.resume`
 # and ACP_RESUME_REFUSE=1 answers `session/resume` with an error.
+# ACP_RESUME_HELD=<n> refuses the first n `session/resume` requests as
+# codex-acp does while its app-server still holds the session
+# (`data.reason` `thread_active_writer`).
 #
 # Records, each written when the variable is set:
 #   ACP_RESUME_PARAMS       the `session/resume` params, as JSON
@@ -230,6 +233,7 @@ def session_turn(message):
 
 mode = os.environ.get("ACP_MODE", "tools")
 
+resume_held = 0
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -275,6 +279,21 @@ for line in sys.stdin:
     elif method == "session/resume":
         params = message.get("params", {})
         record("ACP_RESUME_PARAMS", json.dumps(params, separators=(",", ":")))
+        if resume_held < int(os.environ.get("ACP_RESUME_HELD", "0")):
+            resume_held += 1
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid request: This session is in use by another client.",
+                    "data": {
+                        "reason": "thread_active_writer",
+                        "threadId": params["sessionId"],
+                    },
+                },
+            })
+            continue
         if os.environ.get("ACP_RESUME_REFUSE") == "1":
             send({
                 "jsonrpc": "2.0",

@@ -573,7 +573,8 @@ fn session_of_turn(report: &ExecutionReport, node: &str) -> String {
 /// A later node on the thread running the same agent resumes the session
 /// the first one opened: `session/resume` with that session and the
 /// workspace, the turn runs in it, the thread event says it was reused,
-/// and both nodes record the session the thread keeps.
+/// and both nodes record the session the thread keeps. A session the agent
+/// says is still held is asked for again until it is let go.
 #[tokio::test]
 async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
     let dir = RunDir::new("acp-thread-resume");
@@ -583,6 +584,7 @@ async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
     let graph = with_env(thread_graph(&agent, &agent), &[
         ("ACP_MODE", "resume"),
         ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_HELD", "1"),
         ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
         ("ACP_SESSION_NEW_PARAMS", opened.to_str().expect("utf-8")),
     ]);
@@ -622,6 +624,11 @@ async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
         .map(|e| json!([e["node"], e["thread"], e["session"]]))
         .collect();
     assert_eq!(kept, [json!(["a", "t", first]), json!(["b", "t", first])]);
+    let logs = log_lines(&report);
+    assert!(
+        logs.iter().any(|line| line.contains("is still held")),
+        "{logs:?}"
+    );
 }
 
 /// An agent that does not advertise `session/resume`, or refuses the
