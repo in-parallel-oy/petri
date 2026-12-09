@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, io};
 
-use driver::{ExecutionSlot, HookContext, ParentLink};
+use driver::{ExecutionSlot, HookContext, ParentLink, RecoveredRun};
 use engine::{EngineExit, EngineStart, EntryPoint, Event, MiddlewareKey};
 use ir::{Graph, RunStatus, Value};
 use runtime::{RunAccess, RunRuntime};
@@ -1131,6 +1131,11 @@ impl Coordinator {
             .with_decision_resolver(pipeline.clone())
             .with_capability(client)
             .with_capability(identity);
+        if self.resumed {
+            driver = driver.with_capability(RecoveredRun {
+                execution_index: start.execution_index,
+            });
+        }
         let mut execution_slot = None;
         if let Some(slots) = self.attempt_slots(invocation) {
             let held = slot.map_or_else(ExecutionSlot::empty, ExecutionSlot::holding);

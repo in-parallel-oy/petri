@@ -270,6 +270,18 @@ pub enum ResumeError {
     Replay(#[from] ReplayMismatch),
 }
 
+/// An execution-local step capability marking an execution driven by a
+/// host that recovered its run from storage. Executions before this one ran
+/// in an earlier process, so a service that lives in memory for the run
+/// holds nothing of theirs. A host continuing a stored run supplies it to
+/// every execution it drives, a fresh successor as much as a resumed one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveredRun {
+    /// The execution's index among its invocation's executions, 0 for the
+    /// first.
+    pub execution_index: u32,
+}
+
 /// What a host learns from [`Driver::resume`], before calling `run()`.
 /// The runtime also supplies this as an execution-local step capability so
 /// components can recover transient services from their recorded events.

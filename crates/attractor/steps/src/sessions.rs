@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use pebble_coding_agent::CodingAgentExport;
-use runtime::driver::ResumeInfo;
+use runtime::driver::{RecoveredRun, ResumeInfo};
 use runtime::engine::Event;
 use serde_json::json;
 use steps::StepCtx;
@@ -39,18 +39,19 @@ use crate::fallback::Plan;
 /// as do the sessions ACP nodes on the thread kept, which a native node
 /// cannot continue either.
 pub(crate) fn lost_on_resume(ctx: &StepCtx, thread: &str) -> bool {
-    ctx.capability::<ResumeInfo>().is_some_and(|resume| {
-        is_successor(resume.log.events()) || had_conversation_in_log(resume.log.events(), thread)
-    })
+    recovered_successor(ctx)
+        || ctx
+            .capability::<ResumeInfo>()
+            .is_some_and(|resume| had_conversation_in_log(resume.log.events(), thread))
 }
 
-/// Whether `events` are a successor execution's, one a `loop_restart`
-/// started. Its threads carried over from its predecessor in memory, which
-/// a resume has lost and its own log does not show.
-fn is_successor<'a>(mut events: impl Iterator<Item = &'a Event>) -> bool {
-    events.any(
-        |event| matches!(event, Event::ExecutionStarted { start } if start.execution_index > 0),
-    )
+/// Whether the node runs in a successor execution (one a `loop_restart`
+/// started) of a run recovered from storage. Its threads carry over from
+/// its predecessors in memory, which an earlier process held and its own
+/// log does not show, whether it was resumed or started after the recovery.
+fn recovered_successor(ctx: &StepCtx) -> bool {
+    ctx.capability::<RecoveredRun>()
+        .is_some_and(|recovered| recovered.execution_index > 0)
 }
 
 /// Whether any node on `thread` among `events` had a conversation on it.
@@ -124,13 +125,15 @@ pub(crate) fn acp_thread(
             return AcpLookup::Lost;
         }
     }
-    ctx.capability::<ResumeInfo>()
+    let found = ctx
+        .capability::<ResumeInfo>()
         .map_or(AcpLookup::Unused, |resume| {
-            match acp_thread_in_log(resume.log.events(), thread, &json!(ctx.firing)) {
-                AcpLookup::Unused if is_successor(resume.log.events()) => AcpLookup::Lost,
-                found => found,
-            }
-        })
+            acp_thread_in_log(resume.log.events(), thread, &json!(ctx.firing))
+        });
+    match found {
+        AcpLookup::Unused if recovered_successor(ctx) => AcpLookup::Lost,
+        found => found,
+    }
 }
 
 /// The thread's last record among `events`. An [`ACP_SESSION_EVENT`] with a
@@ -325,7 +328,6 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use ir::FiringId;
-    use runtime::engine::EngineStart;
     use serde_json::json;
 
     use super::*;
@@ -444,18 +446,6 @@ mod tests {
         let events = [acp_session("session", Some("s-1"))];
         assert!(had_conversation_in_log(events.iter(), "session"));
         assert!(!had_conversation_in_log(events.iter(), "other"));
-    }
-
-    #[test]
-    fn a_restarted_successor_execution_reads_a_thread_it_has_no_record_of_as_lost() {
-        let started = |index| Event::ExecutionStarted {
-            start: EngineStart {
-                execution_index: index,
-                ..EngineStart::default()
-            },
-        };
-        assert!(is_successor([started(1)].iter()));
-        assert!(!is_successor([started(0)].iter()));
     }
 
     #[test]
