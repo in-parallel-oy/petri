@@ -619,12 +619,13 @@ previous node's id. `thread_id` on a node or edge without effective `full`
 fidelity is `attractor.thread_id_requires_fidelity_full` at load. The first
 node of a parallel branch has no thread and an explicit `full` reads as
 `summary:high` (Fabro's branch rule), so a thread never reaches into a
-branch; nor does it cross a `loop_restart`, whose successor execution starts
-with its own sessions and its own log. A node whose thread's conversation
-was discarded (its predecessor on the thread failed, the run resumed and
-the conversation was native, or a node of the other backend used the thread
-since) also reads `full` as `summary:high`, once, and starts the thread
-again. This is Fabro's own rule for a restart: its `AgentApiBackend` keeps
+branch. A thread does carry across a `loop_restart`: the successor execution
+shares the run's sessions. Its log holds only its own events, though, so a
+resumed successor reads a thread it has no record of as lost. A node whose
+thread's conversation was discarded (its predecessor on the thread failed,
+the run resumed and the conversation was native, or a node of the other
+backend used the thread since) also reads `full` as `summary:high`, once,
+and starts the thread again. This is Fabro's own rule for a restart: its `AgentApiBackend` keeps
 full-fidelity sessions in an in-memory map per worker, so a resumed node
 runs from the `summary:high` preamble there too. Petri does not persist
 retained native threads across `petri resume` for the same reason; an ACP
@@ -634,7 +635,7 @@ Recovery identifies previously used threads from their recorded thread
 events, even when the interrupted stage was a command. The first successful
 agent on a lost thread retains its rebuilt conversation, so later agents on
 that thread return to `full` fidelity. A thread that was never used before
-the restart still starts fresh.
+the restart still starts fresh, except in a successor execution (above).
 
 The native backend retains a successful node's conversation per thread for
 the run (`attractor_steps::sessions::SessionService`, one per invocation). A
@@ -675,8 +676,7 @@ keeps it, even when the stage it reports failed, as on the native backend. Each 
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
-thread, and `agent` is `null` when the node lost it before it read its
-command). `agent` is the command's program and arguments as a JSON array of
+thread, and `agent` may be `null` then too). `agent` is the command's program and arguments as a JSON array of
 strings; a record whose `agent` is not an array is a lost thread. A node records the loss
 before it opens its session, and opens it only once the run's stores have
 written that record (a store that cannot write fails the node,

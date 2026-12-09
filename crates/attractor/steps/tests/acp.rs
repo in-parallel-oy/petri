@@ -1285,3 +1285,45 @@ async fn a_cancel_while_the_session_opens_cancels_the_node() {
     );
     assert!(took < Duration::from_secs(5), "the cancel took {took:?}");
 }
+
+/// An ACP node that fails loses the thread for the native backend too: the
+/// native node after it does not continue the conversation from before the
+/// failed node's turns, but reads `full` as `summary:high`.
+#[tokio::test]
+async fn a_failed_acp_node_loses_the_thread_for_a_native_node_after_it() {
+    let dir = RunDir::new("acp-thread-failed-mixed");
+    let (client, _provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("native one")),
+        ScriptedCall::response(text_response("native two")),
+    ]);
+    let missing = dir.path().join("missing_agent.py");
+    let graph = lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", default_model="test/model"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        n1 [prompt="One", fidelity="full", thread_id="t", backend="api"]
+        a [prompt="Two", fidelity="full", thread_id="t", backend="acp",
+           acp.command="python3 {}", max_retries=0, on_failure="succeed"]
+        n2 [prompt="Three", fidelity="full", thread_id="t", backend="api"]
+        start -> n1 -> a -> n2 -> exit
+    }}"#,
+        missing.display()
+    ));
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    let lost = of_kind(&report, "attractor.thread.acp_session")
+        .into_iter()
+        .rfind(|t| t["node"] == "a")
+        .expect("a's record");
+    assert!(lost["session"].is_null(), "a failed: {lost}");
+    let n2 = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .rfind(|t| t["node"] == "n2")
+        .expect("n2's thread");
+    assert_eq!(n2["reused"], false, "{n2}");
+    assert_eq!(n2["fidelity"], "summary:high", "{n2}");
+}
