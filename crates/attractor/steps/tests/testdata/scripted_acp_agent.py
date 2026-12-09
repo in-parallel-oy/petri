@@ -22,8 +22,18 @@
 #                    update and text under its own session, the root ends
 #                    it (`subagent_state_update`), reports its own usage and
 #                    answers; a last child usage update follows.
+#   resume           `session/resume` as the real products keep sessions:
+#                    `session/new` names a new session, a plain turn says
+#                    which session it ran in ("turn in <session>").
+#
+# In `resume` mode, ACP_RESUMABLE=1 advertises `sessionCapabilities.resume`
+# and ACP_RESUME_REFUSE=1 answers `session/resume` with an error.
+# ACP_RESUME_HELD=<n> refuses the first n `session/resume` requests as
+# codex-acp does while its app-server still holds the session
+# (`data.reason` `thread_active_writer`).
 #
 # Records, each written when the variable is set:
+#   ACP_RESUME_PARAMS       the `session/resume` params, as JSON
 #   ACP_PERMISSION          the `result` of the permission answer, as JSON
 #   ACP_AUTH_RECORD         the `methodId` the client authenticated with
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
@@ -33,6 +43,7 @@
 import json
 import os
 import sys
+import uuid
 
 session_id = "sess-1"
 authenticated = False
@@ -215,14 +226,22 @@ def plain_turn(message):
     respond(message, {"stopReason": "end_turn"})
 
 
+def session_turn(message):
+    text_chunk("agent_message_chunk", f"turn in {session_id}")
+    respond(message, {"stopReason": "end_turn"})
+
+
 mode = os.environ.get("ACP_MODE", "tools")
 
+resume_held = 0
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
     if method == "initialize":
         record("ACP_INITIALIZE_PARAMS", json.dumps(message.get("params", {}), separators=(",", ":")))
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if mode == "resume" and os.environ.get("ACP_RESUMABLE") == "1":
+            result["agentCapabilities"]["sessionCapabilities"] = {"resume": {}}
         if mode == "auth":
             result["authMethods"] = [
                 {"id": "login", "name": "Log in"},
@@ -254,12 +273,43 @@ for line in sys.stdin:
                 "error": {"code": -32000, "message": "Authentication required"},
             })
             continue
+        if mode == "resume":
+            session_id = f"sess-{uuid.uuid4().hex[:8]}"
         respond(message, {"sessionId": session_id})
+    elif method == "session/resume":
+        params = message.get("params", {})
+        record("ACP_RESUME_PARAMS", json.dumps(params, separators=(",", ":")))
+        if resume_held < int(os.environ.get("ACP_RESUME_HELD", "0")):
+            resume_held += 1
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid request: This session is in use by another client.",
+                    "data": {
+                        "reason": "thread_active_writer",
+                        "threadId": params["sessionId"],
+                    },
+                },
+            })
+            continue
+        if os.environ.get("ACP_RESUME_REFUSE") == "1":
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32002, "message": "session not found"},
+            })
+            continue
+        session_id = params["sessionId"]
+        respond(message, {})
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)
         elif mode == "subagents":
             subagents_turn(message)
+        elif mode == "resume":
+            session_turn(message)
         else:
             plain_turn(message)
         break

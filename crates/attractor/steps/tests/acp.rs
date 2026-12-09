@@ -537,3 +537,162 @@ async fn workflow_secrets_reach_command_and_config_acp_agents_with_explicit_over
         assert!(!format!("{logs:?}").contains("secret-value"));
     }
 }
+
+/// Two ACP nodes on one `full` thread, each naming its agent.
+fn thread_graph(first: &Path, second: &Path) -> Graph {
+    lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", backend="acp"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [prompt="First", fidelity="full", thread_id="t", acp.command="python3 {}"]
+        b [prompt="Second", fidelity="full", thread_id="t", acp.command="python3 {}"]
+        start -> a -> b -> exit
+    }}"#,
+        first.display(),
+        second.display()
+    ))
+}
+
+fn of_kind(report: &ExecutionReport, kind: &str) -> Vec<Value> {
+    customs(report)
+        .into_iter()
+        .filter(|value| value["kind"] == kind)
+        .collect()
+}
+
+/// The session a node's turn ran in, from the scripted agent's answer.
+fn session_of_turn(report: &ExecutionReport, node: &str) -> String {
+    output_of(report, node)["text"]
+        .as_str()
+        .and_then(|text| text.strip_prefix("turn in "))
+        .unwrap_or_else(|| panic!("{node} answered: {}", output_of(report, node)))
+        .to_owned()
+}
+
+/// A later node on the thread running the same agent resumes the session
+/// the first one opened: `session/resume` with that session and the
+/// workspace, the turn runs in it, the thread event says it was reused,
+/// and both nodes record the session the thread keeps. A session the agent
+/// says is still held is asked for again until it is let go.
+#[tokio::test]
+async fn a_later_node_on_a_full_thread_resumes_the_acp_session() {
+    let dir = RunDir::new("acp-thread-resume");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let opened = dir.path().join("new.json");
+    let graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_HELD", "1"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+        ("ACP_SESSION_NEW_PARAMS", opened.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let first = session_of_turn(&report, "a");
+    assert_eq!(session_of_turn(&report, "b"), first);
+    let params: Value =
+        serde_json::from_str(&fs::read_to_string(&resumed).expect("b resumed")).expect("json");
+    let new: Value =
+        serde_json::from_str(&fs::read_to_string(&opened).expect("a opened")).expect("json");
+    assert_eq!(params["sessionId"], json!(first));
+    assert_eq!(
+        params["cwd"], new["cwd"],
+        "resumed where the session was opened"
+    );
+
+    let threads = of_kind(&report, "attractor.thread");
+    let reused: Vec<(&str, bool, &str)> = threads
+        .iter()
+        .map(|t| {
+            (
+                t["node"].as_str().unwrap_or("?"),
+                t["reused"].as_bool().unwrap_or(false),
+                t["fidelity"].as_str().unwrap_or("?"),
+            )
+        })
+        .collect();
+    assert_eq!(reused, [("a", false, "full"), ("b", true, "full")]);
+    let kept: Vec<Value> = of_kind(&report, "attractor.thread.acp_session")
+        .iter()
+        .map(|e| json!([e["node"], e["thread"], e["session"]]))
+        .collect();
+    assert_eq!(kept, [json!(["a", "t", first]), json!(["b", "t", first])]);
+    let logs = log_lines(&report);
+    assert!(
+        logs.iter().any(|line| line.contains("is still held")),
+        "{logs:?}"
+    );
+}
+
+/// An agent that does not advertise `session/resume`, or refuses the
+/// session, gives the later node a new session; the node says so and reads
+/// `full` as `summary:high`, as after any lost conversation.
+#[tokio::test]
+async fn an_agent_that_cannot_resume_gives_a_new_session_from_the_preamble() {
+    for (resumable, refuse, said) in [
+        ("0", "0", "does not advertise `session/resume`"),
+        ("1", "1", "could not resume session"),
+    ] {
+        let dir = RunDir::new("acp-thread-no-resume");
+        let agent = scripted_agent(&dir);
+        let graph = with_env(thread_graph(&agent, &agent), &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", resumable),
+            ("ACP_RESUME_REFUSE", refuse),
+        ]);
+        let report = run(&dir, graph, MapSecrets::empty()).await;
+        assert_eq!(
+            report.status,
+            RunStatus::Success,
+            "{:?}",
+            report.state.errors()
+        );
+        assert_ne!(session_of_turn(&report, "b"), session_of_turn(&report, "a"));
+        let logs = log_lines(&report);
+        assert!(logs.iter().any(|line| line.contains(said)), "{logs:?}");
+        let b = of_kind(&report, "attractor.thread")
+            .into_iter()
+            .find(|t| t["node"] == "b")
+            .expect("b's thread");
+        assert_eq!(b["reused"], false);
+        assert_eq!(b["fidelity"], "summary:high");
+        assert_eq!(b["fidelity_source"], "resume");
+    }
+}
+
+/// A node running another agent than the one holding the thread's session
+/// starts a new session and does not try to resume the other agent's.
+#[tokio::test]
+async fn another_agent_on_the_thread_starts_a_new_session() {
+    let dir = RunDir::new("acp-thread-other-agent");
+    let first = scripted_agent(&dir);
+    let second = scripted_agent_named(&dir, "other_acp_agent.py");
+    let resumed = dir.path().join("resume.json");
+    let graph = with_env(thread_graph(&first, &second), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+        ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert!(!resumed.exists(), "b must not resume a's session");
+    assert_ne!(session_of_turn(&report, "b"), session_of_turn(&report, "a"));
+    let logs = log_lines(&report);
+    assert!(
+        logs.iter()
+            .any(|line| line.contains("was kept by") && line.contains("starts a new session")),
+        "{logs:?}"
+    );
+}
