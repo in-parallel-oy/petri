@@ -163,7 +163,8 @@ fn acp_thread_in_log<'a>(
         None => AcpLookup::Unused,
         Some(ThreadRecord::Native) => AcpLookup::Lost,
         // A firing's own record is a session it may have moved, unless it
-        // gave up waiting for the session without touching it.
+        // says the firing never prompted it (`untouched`): its claim, or a
+        // session it failed to open.
         Some(ThreadRecord::Acp(value))
             if &value["firing"] == firing && value["untouched"] != json!(true) =>
         {
@@ -175,7 +176,13 @@ fn acp_thread_in_log<'a>(
                     session: session.to_owned(),
                     agent,
                 };
-                if value["untouched"] == json!(true) {
+                // An `untouched` record without `held` is an earlier
+                // version's, which wrote one only for a held session.
+                let held = match value.get("held") {
+                    Some(held) => *held == json!(true),
+                    None => value["untouched"] == json!(true),
+                };
+                if held {
                     AcpLookup::Held(kept)
                 } else {
                     AcpLookup::Kept(kept)
@@ -488,6 +495,7 @@ mod tests {
         } = &mut untouched
         {
             value["untouched"] = json!(true);
+            value["held"] = json!(true);
         }
         let events = [acp_session_by(1, "session", Some("s-1")), untouched];
         let held = AcpLookup::Held(AcpThread {
@@ -496,6 +504,30 @@ mod tests {
         });
         assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(2)), held);
         assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(3)), held);
+        // A claim names the session untouched and says whether it is held;
+        // an earlier version's untouched record, without `held`, was held.
+        for (field, expected) in [
+            (Some(false), kept("s-1")),
+            (Some(true), held.clone()),
+            (None, held.clone()),
+        ] {
+            let mut record = acp_session_by(2, "session", Some("s-1"));
+            if let Event::StepProgressRecorded {
+                ev: ir::StepEvent::Custom(value),
+                ..
+            } = &mut record
+            {
+                value["untouched"] = json!(true);
+                if let Some(field) = field {
+                    value["held"] = json!(field);
+                }
+            }
+            assert_eq!(
+                acp_thread_in_log([record].iter(), "session", &json!(2)),
+                expected,
+                "{field:?}"
+            );
+        }
     }
 
     #[test]
