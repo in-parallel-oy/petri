@@ -239,6 +239,9 @@ pub struct Client {
     auth_methods: Vec<Value>,
     /// The tool calls the agent named, by id.
     tools:        BTreeMap<String, ToolCall>,
+    /// Whether the agent said the session to resume was still held: from
+    /// then on, opening fails rather than start a new session.
+    held:         bool,
     /// The tokens the session's turns used, from the session usage
     /// extension.
     usage:        Usage,
@@ -303,6 +306,7 @@ impl Client {
             seq: 0,
             auth_methods: Vec::new(),
             tools: BTreeMap::new(),
+            held: false,
             usage: Usage::default(),
             cost: None,
             context: None,
@@ -838,6 +842,7 @@ impl Client {
                     reason: Some(reason),
                     ..
                 }) if reason == SESSION_HELD => {
+                    self.held = true;
                     let session = session.to_owned();
                     let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
                     match held_next(waited, Instant::now(), deadline) {
@@ -880,6 +885,12 @@ impl Client {
                 Err(other) => return Err(other),
             }
         }
+    }
+
+    /// Whether the agent said the session the node was to resume was still
+    /// held, so the node never touched it.
+    pub fn was_held(&self) -> bool {
+        self.held
     }
 
     /// One session-opening request. An `auth_required` answer authenticates

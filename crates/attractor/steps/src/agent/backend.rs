@@ -94,9 +94,11 @@ pub(crate) enum AgentError {
     Cancelled,
     #[error("{message}")]
     Failed { class: String, message: String },
-    /// The agent still held the session the node was to resume when the
-    /// node gave up waiting for it. The node never touched the session, so
-    /// the thread keeps it; the node fails as `retry_requested`.
+    /// Opening failed once the agent said the session the node was to
+    /// resume was still held, however it then failed (past the wait or the
+    /// timeout, the agent exiting, another refusal). The node never touched
+    /// the session, and something may still be moving it, so the thread
+    /// keeps it; the node fails as `retry_requested`.
     #[error("{0}")]
     SessionHeld(String),
     /// A typed model error, kept whole so the stage reports its class and
@@ -170,9 +172,6 @@ impl From<AcpError> for AgentError {
     fn from(error: AcpError) -> Self {
         match error {
             AcpError::Cancelled => Self::Cancelled,
-            held @ (AcpError::HeldPastTimeout { .. } | AcpError::HeldPastWait { .. }) => {
-                Self::SessionHeld(held.to_string())
-            }
             AcpError::StopReason(reason) => Self::failed(
                 RETRY_REQUESTED_CLASS,
                 format!("the agent stopped with `{reason}`"),
@@ -301,8 +300,13 @@ impl Session {
                     .await
                     .unwrap_or(Err(AcpError::Cancelled));
                 if let Err(error) = opened {
+                    let held = client.was_held() && error != AcpError::Cancelled;
                     client.terminate(ctx.env.grace()).await;
-                    return Err(error.into());
+                    return Err(if held {
+                        AgentError::SessionHeld(error.to_string())
+                    } else {
+                        error.into()
+                    });
                 }
                 client.first_turn_by(deadline);
                 client.defer(deferred);

@@ -668,17 +668,20 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`. One still held after that minute or at
-the timeout, or refused for any reason once the agent said it was held,
-fails the node (`retry_requested`) rather than starting a new session the
-earlier one may still be moving; the node never touched it, so the thread
-keeps it, and the node's retry or the next node asks for it again. The thread's claim (below), starting
+and never past the node's `timeout`. Once the agent has said the session is
+held, opening never falls back to a new session the earlier one may still
+be moving: a session still held after that minute or at the timeout, or any
+other failure to open it but a cancel (another refusal, the agent exiting),
+fails the node (`retry_requested`), and since a session is moved only by a
+prompt and the node sent none, the thread keeps it, so the node's retry or
+the next node asks for it again. The thread's claim (below), starting
 the agent (its spawn, with any layer the executor puts on it) and opening
 its session count against the timeout: a claim not written, a spawn not
 finished when it runs out, or an agent that has not answered an opening
 request (`initialize`, `session/resume`, `session/new`, an authentication)
-or still holds the session, fails the node as a turn that outlives the
-timeout does, the agent terminated if it started; the first turn ends where
+fails the node as a turn that outlives the timeout does, the agent
+terminated if it started (and the thread kept if the agent said its session
+was held); the first turn ends where
 the timeout does, and is not sent when nothing is left. A cancel stops any
 of these at once, and what the host delivers meanwhile (steering, an
 interrupt's text) follows the first prompt. A node running
@@ -686,20 +689,23 @@ another command starts a new session and says so. It, and an agent that
 does not advertise resuming or refuses the session, gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A node that
 fails or is cancelled loses the thread, however it does: before its command
-is read, before its session opens, or in a turn. One whose turns complete
+is read, before its session opens, or in a turn; the one exception is a
+node that fails to open a session the agent said was held, above. One whose turns complete
 keeps it, even when the stage it reports failed, as on the native backend. Each ACP node on a `full` thread records the
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
 thread, and `agent` may be `null` then too; `untouched` is `true` on the
-record a node writes for a held session it gave up waiting for). `agent` is the command's program and arguments as a JSON array of
+record a node writes for a held session it failed to open). `agent` is the command's program and arguments as a JSON array of
 strings; a record whose `agent` is not an array is a lost thread. A node records the loss
 before it opens its session, and opens it only once the run's stores have
 written that record (a store that cannot write fails the node,
 `retry_requested`, before its agent starts); it records the session it
 keeps once its turns are done. A run that crashes mid-node so resumes from
 its log with the thread lost rather than resuming a conversation the node
-may already have moved. Unlike a native conversation, an ACP one
+may already have moved; that includes a crash while the node waits for a
+held session, which it never touched, but nothing moves a session once the
+run that held it is gone, so the resumed node only starts from a summary. Unlike a native conversation, an ACP one
 survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
 The thread is lost instead when that event is the re-run node's own (it
