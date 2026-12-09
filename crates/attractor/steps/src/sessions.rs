@@ -154,7 +154,13 @@ fn acp_thread_in_log<'a>(
     {
         None => AcpLookup::Unused,
         Some(ThreadRecord::Native) => AcpLookup::Lost,
-        Some(ThreadRecord::Acp(value)) if &value["firing"] == firing => AcpLookup::Lost,
+        // A firing's own record is a session it may have moved, unless it
+        // gave up waiting for the session without touching it.
+        Some(ThreadRecord::Acp(value))
+            if &value["firing"] == firing && value["untouched"] != json!(true) =>
+        {
+            AcpLookup::Lost
+        }
         Some(ThreadRecord::Acp(value)) => match (value["session"].as_str(), agent_of(value)) {
             (Some(session), Some(agent)) => AcpLookup::Kept(AcpThread {
                 session: session.to_owned(),
@@ -420,6 +426,23 @@ mod tests {
         );
         assert_eq!(
             acp_thread_in_log(events.iter(), "session", &json!(3)),
+            kept("s-1")
+        );
+    }
+
+    #[test]
+    fn a_firing_rerun_after_leaving_a_held_session_untouched_resumes_it() {
+        let mut untouched = acp_session_by(2, "session", Some("s-1"));
+        if let Event::StepProgressRecorded {
+            ev: ir::StepEvent::Custom(value),
+            ..
+        } = &mut untouched
+        {
+            value["untouched"] = json!(true);
+        }
+        let events = [acp_session_by(1, "session", Some("s-1")), untouched];
+        assert_eq!(
+            acp_thread_in_log(events.iter(), "session", &json!(2)),
             kept("s-1")
         );
     }

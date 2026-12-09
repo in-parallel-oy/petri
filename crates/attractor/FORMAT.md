@@ -668,9 +668,11 @@ nothing, so the earlier conversation is not recorded again. A session the
 agent refuses as still held (codex-acp's `data.reason` `thread_active_writer`:
 its shared app-server keeps a session for a few seconds after the process
 that held it exits) is asked for again every 2 seconds for up to a minute,
-and never past the node's `timeout`; one still held after that minute fails
-the node (`retry_requested`) rather than starting a new session the earlier
-one may still be moving. The thread's claim (below), starting
+and never past the node's `timeout`. One still held after that minute or at
+the timeout, or refused for any reason once the agent said it was held,
+fails the node (`retry_requested`) rather than starting a new session the
+earlier one may still be moving; the node never touched it, so the thread
+keeps it, and the node's retry or the next node asks for it again. The thread's claim (below), starting
 the agent (its spawn, with any layer the executor puts on it) and opening
 its session count against the timeout: a claim not written, a spawn not
 finished when it runs out, or an agent that has not answered an opening
@@ -689,7 +691,8 @@ keeps it, even when the stage it reports failed, as on the native backend. Each 
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
-thread, and `agent` may be `null` then too). `agent` is the command's program and arguments as a JSON array of
+thread, and `agent` may be `null` then too; `untouched` is `true` on the
+record a node writes for a held session it gave up waiting for). `agent` is the command's program and arguments as a JSON array of
 strings; a record whose `agent` is not an array is a lost thread. A node records the loss
 before it opens its session, and opens it only once the run's stores have
 written that record (a store that cannot write fails the node,
@@ -701,7 +704,8 @@ survives a restart: a resumed run takes the thread's last such event and
 resumes that session, since the agent's files outlive the run's process.
 The thread is lost instead when that event is the re-run node's own (it
 kept the session and crashed before it finished, so the conversation
-already holds its turns), or when a native node used the thread after it.
+already holds its turns, unless the record is `untouched`), or when a
+native node used the thread after it.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.
 
 Each resolution is a `StepEvent::Custom` with `kind = "attractor.thread"`

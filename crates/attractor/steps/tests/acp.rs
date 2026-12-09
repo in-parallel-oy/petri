@@ -1394,3 +1394,50 @@ async fn a_recovered_run_starts_an_unrecorded_thread_from_a_summary_then_continu
     }
     assert!(resumed.exists(), "b resumes a's session");
 }
+
+/// A node that gives up waiting for a session the agent still holds never
+/// touched it, so the thread keeps it: the node's retry asks for the same
+/// session again instead of starting a new one while the earlier one may
+/// still be moving, and the record says the session was left untouched.
+#[tokio::test]
+async fn a_retry_after_a_held_session_asks_for_it_again() {
+    let dir = RunDir::new("acp-thread-held-retry");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=1, on_failure="exit"]
+            start -> a -> b -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        status_of(&report, "b").as_deref(),
+        Some("failure"),
+        "{}",
+        output_of(&report, "b")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let kept: Vec<_> = records
+        .iter()
+        .filter(|r| r["node"] == "b" && !r["session"].is_null())
+        .collect();
+    assert_eq!(kept.len(), 2, "each attempt keeps a's session: {records:?}");
+    for record in kept {
+        assert_eq!(record["session"], json!(first), "{record}");
+        assert_eq!(record["untouched"], json!(true), "{record}");
+    }
+}

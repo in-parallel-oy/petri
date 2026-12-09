@@ -174,8 +174,8 @@ pub enum AcpError {
     /// for it again for [`SESSION_HELD_WAIT`]. The node does not start a new
     /// session meanwhile: the earlier one may still be moving.
     #[error(
-        "the agent still held session `{session}` after the node asked for it again for \
-         {waited_ms}ms"
+        "the agent did not let go of session `{session}` while the node asked for it again \
+         for {waited_ms}ms"
     )]
     HeldPastWait { session: String, waited_ms: u64 },
     /// Starting the agent or opening its session outlived the node's
@@ -859,6 +859,15 @@ impl Client {
                     }
                     time::sleep(SESSION_HELD_RETRY).await;
                     waited += SESSION_HELD_RETRY;
+                }
+                // A refusal while the node waits for a held session is no
+                // sign the session was let go: the node fails rather than
+                // start a new one the earlier one may still be moving.
+                Err(AcpError::Rejected { .. }) if !waited.is_zero() => {
+                    return Err(AcpError::HeldPastWait {
+                        session:   session.to_owned(),
+                        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    });
                 }
                 Err(AcpError::Rejected { message, .. }) => {
                     self.log_line(format!(

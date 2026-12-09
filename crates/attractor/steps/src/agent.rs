@@ -401,6 +401,9 @@ impl AgentStep {
                 Ok(planned) => Some(planned),
                 Err(AgentError::Cancelled) => return Outcome::cancelled(),
                 Err(AgentError::Failed { class, message }) => return fail(message, &class),
+                Err(AgentError::SessionHeld(message)) => {
+                    return fail(message, RETRY_REQUESTED_CLASS);
+                }
                 Err(AgentError::Model(failure)) => {
                     return fail(failure.to_string(), &failure.class());
                 }
@@ -583,6 +586,22 @@ impl AgentStep {
             Ok(session) => session,
             Err(AgentError::Cancelled) => return Outcome::cancelled(),
             Err(AgentError::Failed { class, message }) => return fail(message, &class),
+            // The agent still held the session to resume, so the node never
+            // touched it: the thread keeps it, and a retry or the next node
+            // asks for it again rather than starting a new one.
+            Err(AgentError::SessionHeld(message)) => {
+                if let (Some(agent), Some(session), Some(thread)) =
+                    (&acp_agent, &acp_resume, &resolved.thread)
+                {
+                    let kept = AcpThread {
+                        session: session.clone(),
+                        agent:   agent.clone(),
+                    };
+                    keep_untouched_acp_thread(ctx, sessions.as_deref(), &config.node, thread, kept)
+                        .await;
+                }
+                return fail(message, RETRY_REQUESTED_CLASS);
+            }
             Err(AgentError::Model(failure)) => return fail(failure.to_string(), &failure.class()),
         };
         let mut turns = 0;
@@ -662,6 +681,7 @@ impl AgentStep {
             }
             Err(AgentError::Cancelled) => Outcome::cancelled(),
             Err(AgentError::Failed { class, message }) => fail(message, &class),
+            Err(AgentError::SessionHeld(message)) => fail(message, RETRY_REQUESTED_CLASS),
             Err(AgentError::Model(failure)) => fail(failure.to_string(), &failure.class()),
         };
         // Keep successful writes even when a later response or shutdown fails.
@@ -722,6 +742,34 @@ async fn keep_acp_thread(
     }
     let session = kept.as_ref().map(|kept| kept.session.as_str());
     let event = acp_session_event(ctx.firing, ctx.attempt, node, thread, agent, session);
+    let _ = ctx.logs.send(event).await;
+}
+
+/// The thread keeps `kept`, a session the node gave up waiting for without
+/// touching it. The record says so (`untouched`), so a run resumed after a
+/// crash resumes the session even in this node's firing, which otherwise
+/// reads its own record as a session it may have moved.
+async fn keep_untouched_acp_thread(
+    ctx: &StepCtx,
+    sessions: Option<&SessionService>,
+    node: &str,
+    thread: &str,
+    kept: AcpThread,
+) {
+    if let Some(sessions) = sessions {
+        sessions.retain_acp(thread, kept.clone());
+    }
+    let mut event = acp_session_event(
+        ctx.firing,
+        ctx.attempt,
+        node,
+        thread,
+        Some(&kept.agent),
+        Some(&kept.session),
+    );
+    if let ir::StepEvent::Custom(value) = &mut event {
+        value["untouched"] = json!(true);
+    }
     let _ = ctx.logs.send(event).await;
 }
 
