@@ -12,13 +12,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use attractor_steps::acp::ENVELOPE_KIND;
 use attractor_steps::register;
 use frontend_attractor::load;
-use runtime::driver::ExecutionReport;
-use runtime::engine::{Event, EventLog};
+use runtime::driver::{EventObserver, ExecutionReport, ObserveError};
+use runtime::engine::{EngineState, Event, EventLog, EventRecord};
 use runtime::executor::{MapSecrets, Retention};
 use runtime::frontend::{CompileInputs, NoFiles};
 use runtime::ir::{ExprOrValue, Graph, RunStatus, StepEvent, Value};
@@ -891,4 +892,120 @@ async fn a_held_session_is_waited_for_no_longer_than_the_nodes_timeout() {
         took < Duration::from_secs(20),
         "b waited past its timeout: {took:?}"
     );
+}
+
+/// A run store that cannot write: every acknowledged record fails.
+struct RefusingStore;
+
+#[async_trait::async_trait]
+impl EventObserver for RefusingStore {
+    fn on_record(&self, _record: &EventRecord, _recorded_at: u64, _state: &EngineState) {}
+
+    async fn durable(&self, _seq: u64) -> Result<(), ObserveError> {
+        Err(ObserveError::new("refusing-store", "the write failed"))
+    }
+}
+
+/// A node on a `full` thread opens its session only once the run's stores
+/// have written that the thread is taken: when they cannot, the node fails
+/// before it starts its agent, so no conversation moves that a resumed
+/// run's log would still name.
+#[tokio::test]
+async fn a_thread_the_stores_cannot_record_as_taken_fails_the_node_before_its_session_opens() {
+    let dir = RunDir::new("acp-thread-claim-not-durable");
+    let agent = scripted_agent(&dir);
+    let initialize = dir.path().join("initialize.json");
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="exit"]
+            start -> a -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_INITIALIZE_PARAMS", initialize.to_str().expect("utf-8")),
+        ],
+    );
+    let report = runtime(&dir, MapSecrets::empty())
+        .observe(Arc::new(RefusingStore))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert_eq!(status_of(&report, "a").as_deref(), Some("failure"));
+    let output = output_of(&report, "a");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("could not be recorded as taken")),
+        "{output}"
+    );
+    assert!(!initialize.exists(), "the agent was started");
+}
+
+/// Every request that opens the session waits within the node's timeout:
+/// an agent that never answers `initialize`, or the `session/resume` of a
+/// later node, is terminated and the node fails as a turn that outlives
+/// the timeout does.
+#[tokio::test]
+async fn an_agent_that_never_answers_an_opening_request_fails_within_the_nodes_timeout() {
+    for (silent_on, node) in [("initialize", "a"), ("session/resume", "b")] {
+        let dir = RunDir::new("acp-opening-timeout");
+        let agent = scripted_agent(&dir);
+        let graph = with_env(
+            lower(&format!(
+                r#"digraph T {{
+                graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+                start [shape=Mdiamond]
+                exit [shape=Msquare]
+                a [prompt="First", fidelity="full", thread_id="t", timeout="2s",
+                   max_retries=0, on_failure="exit"]
+                b [prompt="Second", fidelity="full", thread_id="t", timeout="2s",
+                   max_retries=0, on_failure="exit"]
+                start -> a -> b -> exit
+            }}"#,
+                agent.display()
+            )),
+            &[
+                ("ACP_MODE", "resume"),
+                ("ACP_RESUMABLE", "1"),
+                ("ACP_SILENT_ON", silent_on),
+            ],
+        );
+        let started = Instant::now();
+        let report = run(&dir, graph, MapSecrets::empty()).await;
+        let took = started.elapsed();
+        assert_eq!(
+            status_of(&report, node).as_deref(),
+            Some("failure"),
+            "{silent_on}"
+        );
+        let output = output_of(&report, node);
+        assert_eq!(
+            output["failure_class"],
+            json!("retry_requested"),
+            "{output}"
+        );
+        assert!(
+            output["failure_reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("outlived the node's timeout")),
+            "{silent_on}: {output}"
+        );
+        assert!(
+            took < Duration::from_secs(20),
+            "{silent_on}: {node} outlived its timeout: {took:?}"
+        );
+    }
 }

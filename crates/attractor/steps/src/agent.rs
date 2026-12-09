@@ -32,7 +32,9 @@ use backend::{AgentError, Prompt, Session};
 use execution::ExecutionIdentity;
 use execution::controls::LiveTurns;
 use frontend_attractor::Policy;
-use frontend_attractor::kinds::{AGENT_KIND, MAX_OUTPUT_RETRIES, StageOutcome};
+use frontend_attractor::kinds::{
+    AGENT_KIND, MAX_OUTPUT_RETRIES, RETRY_REQUESTED_CLASS, StageOutcome,
+};
 use frontend_attractor::mcps::McpServer;
 use frontend_attractor::subagents::SubagentConfig;
 use ir::{LogStream, Metrics, Outcome, StepKindId, Value};
@@ -40,7 +42,7 @@ use pebble_coding_agent::ShutdownReason;
 use serde::Deserialize;
 use serde_json::json;
 use smol_str::SmolStr;
-use steps::{Step, StepCtx};
+use steps::{ProgressError, Step, StepCtx};
 
 use crate::acp::{AgentCommand, EnvValue, Opened};
 use crate::blobs::{self, OutputStore};
@@ -495,23 +497,32 @@ impl AgentStep {
             }
         };
         // Before the node touches the session, the thread is recorded as
-        // lost: a run that crashes from here on, and resumes from its log,
-        // must not resume a conversation this node may already have moved.
-        // The node records the session it keeps once its turns are done.
+        // lost, and the record is durable before the session is opened: a
+        // run that crashes from here on, and resumes from its log, must not
+        // resume a conversation this node may already have moved. The node
+        // records the session it keeps once its turns are done.
         if config.backend == AgentBackend::Acp
             && retain_thread
             && let Some(thread) = &resolved.thread
         {
-            keep_acp_thread(
+            *recorded = true;
+            if let Err(error) = claim_acp_thread(
                 ctx,
                 sessions.as_deref(),
                 &config.node,
                 thread,
                 acp_agent.as_deref(),
-                None,
             )
-            .await;
-            *recorded = true;
+            .await
+            {
+                return fail(
+                    format!(
+                        "the thread `{thread}` could not be recorded as taken before its session \
+                         was opened: {error}"
+                    ),
+                    RETRY_REQUESTED_CLASS,
+                );
+            }
         }
         let open = Box::pin(Session::open(&config, ctx, resume, acp_resume.as_deref()));
         let opened = open.await;
@@ -667,18 +678,47 @@ async fn keep_acp_thread(
             None => sessions.mark_lost(thread),
         }
     }
+    let session = kept.as_ref().map(|kept| kept.session.as_str());
     let _ = ctx
         .logs
-        .send(ir::StepEvent::Custom(json!({
-            "kind": ACP_SESSION_EVENT,
-            "node": node,
-            "firing": ctx.firing,
-            "attempt": ctx.attempt,
-            "thread": thread,
-            "agent": agent,
-            "session": kept.map(|kept| kept.session),
-        })))
+        .send(acp_session_event(ctx, node, thread, agent, session))
         .await;
+}
+
+/// The thread taken by a node about to open its session: lost in the run,
+/// and a loss event the run's stores have written, which a run resumed
+/// after a crash reads.
+async fn claim_acp_thread(
+    ctx: &StepCtx,
+    sessions: Option<&SessionService>,
+    node: &str,
+    thread: &str,
+    agent: Option<&str>,
+) -> Result<(), ProgressError> {
+    if let Some(sessions) = sessions {
+        sessions.mark_lost(thread);
+    }
+    ctx.logs
+        .send_acked(acp_session_event(ctx, node, thread, agent, None))
+        .await
+}
+
+fn acp_session_event(
+    ctx: &StepCtx,
+    node: &str,
+    thread: &str,
+    agent: Option<&str>,
+    session: Option<&str>,
+) -> ir::StepEvent {
+    ir::StepEvent::Custom(json!({
+        "kind": ACP_SESSION_EVENT,
+        "node": node,
+        "firing": ctx.firing,
+        "attempt": ctx.attempt,
+        "thread": thread,
+        "agent": agent,
+        "session": session,
+    }))
 }
 
 async fn run_session(
