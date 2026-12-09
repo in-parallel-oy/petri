@@ -701,7 +701,13 @@ node that fails, any way but a cancel, before it opens a session the agent
 said was held (above), even before its command is read, and one that
 resumed its session but cannot record it opened (below): neither prompted
 the session, so the thread keeps it, held in the first case. One whose turns complete
-keeps it, even when the stage it reports failed, as on the native backend. Each ACP node on a `full` thread records the
+keeps it, even when the stage it reports failed, as on the native backend.
+A node takes the thread's session as it looks it up, marking the thread
+lost in the same step, as a native node takes its retained conversation:
+another node naming the thread at the same time (in a child invocation
+running in parallel) finds it lost and starts its own session from a
+summary, rather than resume the same session alongside it, and the thread
+holds whichever session the last of them leaves. Each ACP node on a `full` thread records the
 session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
