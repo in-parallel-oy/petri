@@ -455,13 +455,14 @@ impl AgentStep {
             && let Some(thread) = resolved.thread.clone()
         {
             match sessions::acp_thread(ctx, sessions.as_deref(), &thread) {
-                AcpLookup::Kept(kept) if &kept.agent == agent => {
-                    acp_held = sessions.as_deref().is_some_and(|s| s.held(&thread));
+                AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
+                AcpLookup::Held(kept) if &kept.agent == agent => {
+                    acp_held = true;
                     acp_resume = Some(kept.session);
                 }
                 // Another agent's conversation is lost to this one: the new
                 // session starts from the preamble, as after any loss.
-                AcpLookup::Kept(kept) => {
+                AcpLookup::Kept(kept) | AcpLookup::Held(kept) => {
                     ctx.log(
                         LogStream::Stderr,
                         format!(
@@ -547,7 +548,21 @@ impl AgentStep {
                     None => Some(claim.await),
                 }
             };
-            match unless_cancelled(&mut ctx.control, &mut deferred, claim).await {
+            let claimed = unless_cancelled(&mut ctx.control, &mut deferred, claim).await;
+            // A claim not written leaves a held session untouched: the
+            // thread keeps it, as after any other failure to open it.
+            if matches!(claimed, Some(None | Some(Err(_))))
+                && acp_held
+                && let (Some(agent), Some(session)) = (&acp_agent, &acp_resume)
+            {
+                let kept = AcpThread {
+                    session: session.clone(),
+                    agent:   agent.clone(),
+                };
+                keep_untouched_acp_thread(ctx, sessions.as_deref(), &config.node, thread, kept)
+                    .await;
+            }
+            match claimed {
                 None => return Outcome::cancelled(),
                 Some(None) => {
                     return fail(
@@ -802,7 +817,10 @@ async fn keep_untouched_acp_thread(
     if let ir::StepEvent::Custom(value) = &mut event {
         value["untouched"] = json!(true);
     }
-    let _ = ctx.logs.send(event).await;
+    // Written before the node ends, so a run resumed after a crash still
+    // finds the session held; a store that cannot write it in the grace
+    // period leaves the thread lost there, which nothing then moves.
+    let _ = time::timeout(ctx.env.grace(), ctx.logs.send_acked(event)).await;
 }
 
 /// The run's stores' record that the thread is taken (a loss event), which

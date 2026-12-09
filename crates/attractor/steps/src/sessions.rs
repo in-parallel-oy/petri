@@ -105,6 +105,10 @@ pub struct AcpThread {
 pub enum AcpLookup {
     /// A conversation to resume.
     Kept(AcpThread),
+    /// A conversation to resume that the agent last said it still held, and
+    /// no node has opened since: opening it never falls back to a new
+    /// session.
+    Held(AcpThread),
     /// The thread had a conversation and lost it: the node degrades.
     Lost,
     /// The thread has not had a conversation yet.
@@ -121,7 +125,11 @@ pub(crate) fn acp_thread(
 ) -> AcpLookup {
     if let Some(sessions) = sessions {
         if let Some(kept) = sessions.acp(thread) {
-            return AcpLookup::Kept(kept);
+            return if sessions.held(thread) {
+                AcpLookup::Held(kept)
+            } else {
+                AcpLookup::Kept(kept)
+            };
         }
         if sessions.lost(thread) {
             return AcpLookup::Lost;
@@ -162,10 +170,17 @@ fn acp_thread_in_log<'a>(
             AcpLookup::Lost
         }
         Some(ThreadRecord::Acp(value)) => match (value["session"].as_str(), agent_of(value)) {
-            (Some(session), Some(agent)) => AcpLookup::Kept(AcpThread {
-                session: session.to_owned(),
-                agent,
-            }),
+            (Some(session), Some(agent)) => {
+                let kept = AcpThread {
+                    session: session.to_owned(),
+                    agent,
+                };
+                if value["untouched"] == json!(true) {
+                    AcpLookup::Held(kept)
+                } else {
+                    AcpLookup::Kept(kept)
+                }
+            }
             _ => AcpLookup::Lost,
         },
     }
@@ -475,10 +490,12 @@ mod tests {
             value["untouched"] = json!(true);
         }
         let events = [acp_session_by(1, "session", Some("s-1")), untouched];
-        assert_eq!(
-            acp_thread_in_log(events.iter(), "session", &json!(2)),
-            kept("s-1")
-        );
+        let held = AcpLookup::Held(AcpThread {
+            session: "s-1".into(),
+            agent:   json!(["codex-acp"]).to_string(),
+        });
+        assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(2)), held);
+        assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(3)), held);
     }
 
     #[test]

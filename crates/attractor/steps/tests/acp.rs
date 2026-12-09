@@ -1572,3 +1572,60 @@ async fn a_cancel_during_a_held_wait_loses_the_thread() {
         .expect("b's record");
     assert!(b["session"].is_null(), "{b}");
 }
+
+/// A node that fails to open a held session in a way unrelated to the hold
+/// (a secret it cannot resolve) still leaves the session on the thread, and
+/// the node after it resumes it once the agent lets go.
+#[tokio::test]
+async fn any_failure_to_open_a_held_session_keeps_it_for_the_next_node() {
+    let dir = RunDir::new("acp-thread-held-secret");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", timeout="3s",
+               max_retries=0, on_failure="succeed"]
+            c [prompt="Third", fidelity="full", thread_id="t", max_retries=0,
+               on_failure="succeed"]
+            d [prompt="Fourth", fidelity="full", thread_id="t"]
+            start -> a -> b -> c -> d -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_HELD", "1000"),
+        ],
+    );
+    let script = agent.to_str().expect("utf-8");
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "AGENT_KEY": { "$secret": "NOT_THERE" } },
+    }});
+    node_config(&mut graph, "d")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script],
+        "env": { "ACP_RESUME_HELD": "0" },
+    }});
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        output_of(&report, "c")["failure_class"],
+        json!("secret_unavailable")
+    );
+    let first = session_of_turn(&report, "a");
+    let records = of_kind(&report, "attractor.thread.acp_session");
+    let c = records
+        .iter()
+        .rfind(|r| r["node"] == "c")
+        .unwrap_or_else(|| panic!("c's record: {records:?}"));
+    assert_eq!(c["session"], json!(first), "{c}");
+    assert_eq!(c["untouched"], json!(true), "{c}");
+    assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
+    assert_eq!(session_of_turn(&report, "d"), first);
+}

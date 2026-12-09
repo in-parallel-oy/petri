@@ -672,8 +672,9 @@ and never past the node's `timeout`. Once the agent has said the session is
 held, opening never falls back to a new session the earlier one may still
 be moving: a session still held after that minute or at the timeout, or
 another refusal, fails the node (`retry_requested`). A node that fails to
-open a held session, any way but a cancel (those, the agent exiting, a
-secret it cannot resolve), keeps it on the thread, since a session is moved
+open a held session, any way but a cancel (past the wait or the timeout,
+another refusal, the agent exiting, a secret it cannot resolve, its claim
+not written), keeps it on the thread, since a session is moved
 only by a prompt and the node sent none; the node's retry or the next node
 asks for it again, still as held, until one opens it. The thread's claim (below), starting
 the agent (its spawn, with any layer the executor puts on it) and opening
@@ -687,8 +688,8 @@ the timeout does, and is not sent when nothing is left. A cancel stops any
 of these at once, and what the host delivers meanwhile (steering, an
 interrupt's text) follows the first prompt. A node running
 another command starts a new session and says so. It, and an agent that
-does not advertise resuming or refuses the session (one it has not said is
-held), gets a new session and
+does not advertise resuming or refuses the session, before it has ever said
+the session is held, gets a new session and
 reads `full` as `summary:high`, as for any lost conversation. A node that
 fails or is cancelled loses the thread, however it does: before its command
 is read, before its session opens, or in a turn; the one exception is a
@@ -698,7 +699,8 @@ session it leaves as a `StepEvent::Custom` with
 `kind = "attractor.thread.acp_session"` (`node`, `firing`, `attempt`,
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
 thread, and `agent` may be `null` then too; `untouched` is `true` on the
-record a node writes for a held session it failed to open). `agent` is the command's program and arguments as a JSON array of
+record a node writes for a held session it failed to open, which a later
+node, in this run or one resumed after a crash, still resumes as held). `agent` is the command's program and arguments as a JSON array of
 strings; a record whose `agent` is not an array is a lost thread. A node records the loss
 before it opens its session, and opens it only once the run's stores have
 written that record (a store that cannot write fails the node,
