@@ -676,7 +676,9 @@ async fn an_agent_that_cannot_resume_gives_a_new_session_from_the_preamble() {
 }
 
 /// A node running another agent than the one holding the thread's session
-/// starts a new session and does not try to resume the other agent's.
+/// starts a new session and does not try to resume the other agent's: the
+/// conversation is lost to it, so it reads `full` as `summary:high` and
+/// starts from the preamble.
 #[tokio::test]
 async fn another_agent_on_the_thread_starts_a_new_session() {
     let dir = RunDir::new("acp-thread-other-agent");
@@ -703,6 +705,13 @@ async fn another_agent_on_the_thread_starts_a_new_session() {
             .any(|line| line.contains("was kept by") && line.contains("starts a new session")),
         "{logs:?}"
     );
+    let b = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .find(|t| t["node"] == "b")
+        .expect("b's thread");
+    assert_eq!(b["reused"], false);
+    assert_eq!(b["fidelity"], "summary:high");
+    assert_eq!(b["fidelity_source"], "resume");
 }
 
 /// A node that fails before its session opens loses the thread like any

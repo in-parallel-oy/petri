@@ -449,6 +449,8 @@ impl AgentStep {
         {
             match sessions::acp_thread(ctx, sessions.as_deref(), &thread) {
                 AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
+                // Another agent's conversation is lost to this one: the new
+                // session starts from the preamble, as after any loss.
                 AcpLookup::Kept(kept) => {
                     ctx.log(
                         LogStream::Stderr,
@@ -459,6 +461,7 @@ impl AgentStep {
                         ),
                     )
                     .await;
+                    resolved = config.resolve(true);
                 }
                 AcpLookup::Lost => resolved = config.resolve(true),
                 AcpLookup::Unused => {}
