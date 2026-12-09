@@ -294,7 +294,33 @@ impl Step for AgentStep {
     const NAME: &'static str = "attractor/agent";
     type Config = AgentConfig;
 
-    async fn run(&self, mut config: AgentConfig, mut ctx: StepCtx) -> Outcome {
+    async fn run(&self, config: AgentConfig, mut ctx: StepCtx) -> Outcome {
+        // An ACP node on a `full` thread leaves the thread either the
+        // session it ran in or nothing: however the node ends without
+        // keeping one (a bad config, a command that does not parse, a
+        // session that never opens, a failed or cancelled turn), the thread
+        // is lost.
+        let acp_thread = (config.backend == AgentBackend::Acp)
+            .then(|| config.resolve(false))
+            .filter(|resolved| resolved.fidelity == Fidelity::Full)
+            .and_then(|resolved| resolved.thread);
+        let node = config.node.clone();
+        let mut kept = false;
+        let outcome = self.stage(config, &mut ctx, &mut kept).await;
+        if let Some(thread) = acp_thread
+            && !kept
+        {
+            let sessions = ctx.capability::<SessionService>();
+            keep_acp_thread(&ctx, sessions.as_deref(), &node, &thread, None, None).await;
+        }
+        outcome
+    }
+}
+
+impl AgentStep {
+    /// The stage itself. `kept` is set once an ACP node on a `full` thread
+    /// has kept its session for the thread.
+    async fn stage(&self, mut config: AgentConfig, ctx: &mut StepCtx, kept: &mut bool) -> Outcome {
         if let Some(store) = ctx.capability::<OutputStore>() {
             blobs::restore_fabro_view(&mut config.kv, &mut config.nodes, store.0.as_ref()).await;
         }
@@ -323,7 +349,7 @@ impl Step for AgentStep {
             Err(message) => return fail(message, "bad_config"),
         };
         let started = Instant::now();
-        stage::record(&ctx);
+        stage::record(ctx);
         let run_id = ctx
             .capability::<RunInfo>()
             .map(|run| run.run_id.clone())
@@ -362,7 +388,7 @@ impl Step for AgentStep {
                 );
             }
             let request = StageRequest::for_agent(&config);
-            planned = match fallback::plan_for_stage(&mut ctx, &client.0, &request).await {
+            planned = match fallback::plan_for_stage(ctx, &client.0, &request).await {
                 Ok(planned) => Some(planned),
                 Err(AgentError::Cancelled) => return Outcome::cancelled(),
                 Err(AgentError::Failed { class, message }) => return fail(message, &class),
@@ -394,7 +420,7 @@ impl Step for AgentStep {
                     retained = None;
                 }
                 None if sessions.as_ref().is_some_and(|s| s.lost(&thread))
-                    || sessions::lost_on_resume(&ctx, &thread) =>
+                    || sessions::lost_on_resume(ctx, &thread) =>
                 {
                     resolved = config.resolve(true);
                 }
@@ -413,7 +439,7 @@ impl Step for AgentStep {
             && resolved.fidelity == Fidelity::Full
             && let Some(thread) = resolved.thread.clone()
         {
-            match sessions::acp_thread(&ctx, sessions.as_deref(), &thread) {
+            match sessions::acp_thread(ctx, sessions.as_deref(), &thread) {
                 AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
                 AcpLookup::Kept(kept) => {
                     ctx.log(
@@ -433,7 +459,7 @@ impl Step for AgentStep {
         // The native node's thread is settled; an ACP node's is once its
         // session is open.
         if config.backend == AgentBackend::Api {
-            record_thread(&ctx, &config, &resolved, retained.is_some()).await;
+            record_thread(ctx, &config, &resolved, retained.is_some()).await;
         }
         // A retained thread continues on its own plan, at the route it
         // reached; a fresh session starts this node's plan at its original.
@@ -449,7 +475,7 @@ impl Step for AgentStep {
             }
             (None, Some(frozen)) => {
                 let plan = frozen.plan();
-                fallback::Stage::of(&ctx).plan(&plan, &frozen.notices).await;
+                fallback::Stage::of(ctx).plan(&plan, &frozen.notices).await;
                 (plan.clone(), Resume::Fresh(plan))
             }
             (None, None) => {
@@ -462,12 +488,7 @@ impl Step for AgentStep {
                 (plan.clone(), Resume::Fresh(plan))
             }
         };
-        let open = Box::pin(Session::open(
-            &config,
-            &mut ctx,
-            resume,
-            acp_resume.as_deref(),
-        ));
+        let open = Box::pin(Session::open(&config, ctx, resume, acp_resume.as_deref()));
         let opened = open.await;
         if config.backend == AgentBackend::Acp {
             let resumed = opened
@@ -478,26 +499,13 @@ impl Step for AgentStep {
             if acp_resume.is_some() && !resumed {
                 resolved = config.resolve(true);
             }
-            record_thread(&ctx, &config, &resolved, resumed).await;
+            record_thread(ctx, &config, &resolved, resumed).await;
         }
         let mut session = match opened {
             Ok(session) => session,
-            Err(error) => {
-                // A node that could not open its session fails, so it loses
-                // the thread like any failed node.
-                if let Some(agent) = &acp_agent
-                    && retain_thread
-                    && let Some(thread) = &resolved.thread
-                {
-                    keep_acp_thread(&ctx, sessions.as_deref(), &config.node, thread, agent, None)
-                        .await;
-                }
-                return match error {
-                    AgentError::Cancelled => Outcome::cancelled(),
-                    AgentError::Failed { class, message } => fail(message, &class),
-                    AgentError::Model(failure) => fail(failure.to_string(), &failure.class()),
-                };
-            }
+            Err(AgentError::Cancelled) => return Outcome::cancelled(),
+            Err(AgentError::Failed { class, message }) => return fail(message, &class),
+            Err(AgentError::Model(failure)) => return fail(failure.to_string(), &failure.class()),
         };
         let mut turns = 0;
         let result = Box::pin(run_session(
@@ -505,7 +513,7 @@ impl Step for AgentStep {
             resolved.fidelity,
             &run_id,
             &contract,
-            &mut ctx,
+            ctx,
             &mut session,
             &mut turns,
         ))
@@ -543,15 +551,22 @@ impl Step for AgentStep {
         if let Some(agent) = &acp_agent
             && retain_thread
             && let Some(thread) = &resolved.thread
+            && let (Ok(_), Some((id, _))) = (&result, session.acp_session())
         {
-            let kept = match (&result, session.acp_session()) {
-                (Ok(_), Some((id, _))) => Some(AcpThread {
-                    session: id.to_owned(),
-                    agent:   agent.clone(),
-                }),
-                _ => None,
+            let session = AcpThread {
+                session: id.to_owned(),
+                agent:   agent.clone(),
             };
-            keep_acp_thread(&ctx, sessions.as_deref(), &config.node, thread, agent, kept).await;
+            keep_acp_thread(
+                ctx,
+                sessions.as_deref(),
+                &config.node,
+                thread,
+                Some(agent),
+                Some(session),
+            )
+            .await;
+            *kept = true;
         }
         let shutdown = session.shutdown(reason, ctx.env.grace()).await;
         let result = match result {
@@ -609,8 +624,8 @@ async fn record_thread(ctx: &StepCtx, config: &AgentConfig, resolved: &Resolved,
 }
 
 /// Record the conversation an ACP node leaves on a `full` thread: `kept`
-/// is the session a later node may resume, `None` the thread's loss (a
-/// failed node, including one that could not open its session). The run's
+/// is the session a later node may resume, `None` the thread's loss.
+/// `agent` is `None` when the node's command never parsed. The run's
 /// record serves later nodes; the [`ACP_SESSION_EVENT`] serves a restarted
 /// run.
 async fn keep_acp_thread(
@@ -618,7 +633,7 @@ async fn keep_acp_thread(
     sessions: Option<&SessionService>,
     node: &str,
     thread: &str,
-    agent: &str,
+    agent: Option<&str>,
     kept: Option<AcpThread>,
 ) {
     if let Some(sessions) = sessions {
