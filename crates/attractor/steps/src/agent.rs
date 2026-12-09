@@ -482,9 +482,22 @@ impl Step for AgentStep {
         }
         let mut session = match opened {
             Ok(session) => session,
-            Err(AgentError::Cancelled) => return Outcome::cancelled(),
-            Err(AgentError::Failed { class, message }) => return fail(message, &class),
-            Err(AgentError::Model(failure)) => return fail(failure.to_string(), &failure.class()),
+            Err(error) => {
+                // A node that could not open its session fails, so it loses
+                // the thread like any failed node.
+                if let Some(agent) = &acp_agent
+                    && retain_thread
+                    && let Some(thread) = &resolved.thread
+                {
+                    keep_acp_thread(&ctx, sessions.as_deref(), &config.node, thread, agent, None)
+                        .await;
+                }
+                return match error {
+                    AgentError::Cancelled => Outcome::cancelled(),
+                    AgentError::Failed { class, message } => fail(message, &class),
+                    AgentError::Model(failure) => fail(failure.to_string(), &failure.class()),
+                };
+            }
         };
         let mut turns = 0;
         let result = Box::pin(run_session(
@@ -538,24 +551,7 @@ impl Step for AgentStep {
                 }),
                 _ => None,
             };
-            if let Some(sessions) = &sessions {
-                match &kept {
-                    Some(kept) => sessions.retain_acp(thread, kept.clone()),
-                    None => sessions.mark_lost(thread),
-                }
-            }
-            let _ = ctx
-                .logs
-                .send(ir::StepEvent::Custom(json!({
-                    "kind": ACP_SESSION_EVENT,
-                    "node": config.node,
-                    "firing": ctx.firing,
-                    "attempt": ctx.attempt,
-                    "thread": thread,
-                    "agent": agent,
-                    "session": kept.map(|kept| kept.session),
-                })))
-                .await;
+            keep_acp_thread(&ctx, sessions.as_deref(), &config.node, thread, agent, kept).await;
         }
         let shutdown = session.shutdown(reason, ctx.env.grace()).await;
         let result = match result {
@@ -608,6 +604,39 @@ async fn record_thread(ctx: &StepCtx, config: &AgentConfig, resolved: &Resolved,
             "thread_source": resolved.thread_source.map(Source::as_str),
             "reused": reused,
             "backend": match config.backend { AgentBackend::Api => "api", AgentBackend::Acp => "acp" },
+        })))
+        .await;
+}
+
+/// Record the conversation an ACP node leaves on a `full` thread: `kept`
+/// is the session a later node may resume, `None` the thread's loss (a
+/// failed node, including one that could not open its session). The run's
+/// record serves later nodes; the [`ACP_SESSION_EVENT`] serves a restarted
+/// run.
+async fn keep_acp_thread(
+    ctx: &StepCtx,
+    sessions: Option<&SessionService>,
+    node: &str,
+    thread: &str,
+    agent: &str,
+    kept: Option<AcpThread>,
+) {
+    if let Some(sessions) = sessions {
+        match &kept {
+            Some(kept) => sessions.retain_acp(thread, kept.clone()),
+            None => sessions.mark_lost(thread),
+        }
+    }
+    let _ = ctx
+        .logs
+        .send(ir::StepEvent::Custom(json!({
+            "kind": ACP_SESSION_EVENT,
+            "node": node,
+            "firing": ctx.firing,
+            "attempt": ctx.attempt,
+            "thread": thread,
+            "agent": agent,
+            "session": kept.map(|kept| kept.session),
         })))
         .await;
 }

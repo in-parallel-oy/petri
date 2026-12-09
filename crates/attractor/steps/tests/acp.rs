@@ -696,3 +696,63 @@ async fn another_agent_on_the_thread_starts_a_new_session() {
         "{logs:?}"
     );
 }
+
+/// A node that cannot open its session fails, so it loses the thread like
+/// any failed node: a failure-routed node running the agent that holds the
+/// thread's session starts a new one from the preamble, and the failed node
+/// records the loss for a restarted run.
+#[tokio::test]
+async fn a_node_that_cannot_open_its_session_loses_the_thread() {
+    let dir = RunDir::new("acp-thread-open-failure");
+    let agent = scripted_agent(&dir);
+    let resumed = dir.path().join("resume.json");
+    let mut graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t"]
+            b [prompt="Second", fidelity="full", thread_id="t", on_failure="route"]
+            c [prompt="Third", fidelity="full", thread_id="t"]
+            start -> a -> b -> c -> exit
+        }}"#,
+            agent.display()
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_RESUME_PARAMS", resumed.to_str().expect("utf-8")),
+        ],
+    );
+    // The same agent, with an environment the run cannot supply: the
+    // session never opens.
+    node_config(&mut graph, "b")["acp"] = json!({
+        "config": {
+            "command": "python3",
+            "args": [agent.to_str().expect("utf-8")],
+            "env": { "AGENT_KEY": { "$secret": "NOT_THERE" } },
+        }
+    });
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(status_of(&report, "b").as_deref(), Some("failure"));
+    assert_eq!(
+        output_of(&report, "b")["failure_class"],
+        json!("secret_unavailable")
+    );
+    assert!(!resumed.exists(), "c must not resume a's session");
+    let first = session_of_turn(&report, "a");
+    assert_ne!(session_of_turn(&report, "c"), first);
+    let c = of_kind(&report, "attractor.thread")
+        .into_iter()
+        .find(|t| t["node"] == "c")
+        .expect("c's thread");
+    assert_eq!(c["reused"], false);
+    assert_eq!(c["fidelity"], "summary:high");
+    let kept: Vec<Value> = of_kind(&report, "attractor.thread.acp_session")
+        .iter()
+        .map(|e| json!([e["node"], e["session"]]))
+        .collect();
+    assert_eq!(kept[..2], [json!(["a", first]), json!(["b", null])]);
+    assert_eq!(kept[2][0], "c");
+}
