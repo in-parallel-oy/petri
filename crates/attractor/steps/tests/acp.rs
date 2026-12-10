@@ -2171,3 +2171,37 @@ async fn a_held_session_not_recorded_held_fails_without_waiting() {
     assert_eq!(status_of(&report, "d").as_deref(), Some("success"));
     assert_eq!(session_of_turn(&report, "c"), session_of_turn(&report, "a"));
 }
+
+/// An agent that names a secret the stage gave it as its session is
+/// refused: the session is never used, recorded on the thread or logged.
+#[tokio::test]
+async fn a_session_id_holding_a_secret_is_refused_and_never_recorded() {
+    let dir = RunDir::new("acp-thread-secret-session");
+    let agent = scripted_agent(&dir);
+    let mut graph = with_env(thread_graph(&agent, &agent), &[
+        ("ACP_MODE", "resume"),
+        ("ACP_RESUMABLE", "1"),
+    ]);
+    node_config(&mut graph, "a")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [agent.to_str().expect("utf-8")],
+        "env": {
+            "AGENT_KEY": { "$secret": "AGENT_KEY" },
+            "ACP_SESSION_ID_FROM": "AGENT_KEY",
+        },
+    }});
+    let secrets = MapSecrets::from_pairs(&[("AGENT_KEY", "agent-secret-value")]);
+    let report = run(&dir, graph, secrets).await;
+    let log = format!("{:?}", report.state.log.records());
+    assert!(
+        !log.contains("agent-secret-value"),
+        "the secret reached the log"
+    );
+    let output = output_of(&report, "a");
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("contains a secret")),
+        "{output}"
+    );
+}

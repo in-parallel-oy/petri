@@ -42,6 +42,8 @@
 #   ACP_AUTH_RECORD         the `methodId` the client authenticated with
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
+# ACP_SESSION_ID_FROM=<variable> answers `session/new` with that environment
+# variable's value as the session, as an agent leaking a secret would.
 #   ACP_INITIALIZE_PARAMS   the `initialize` params, as JSON
 #   ACP_PROMPT_RECORD       the session of a `session/prompt`
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
@@ -282,6 +284,8 @@ for line in sys.stdin:
             continue
         if mode == "resume":
             session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        if os.environ.get("ACP_SESSION_ID_FROM"):
+            session_id = os.environ.get(os.environ["ACP_SESSION_ID_FROM"], "")
         respond(message, {"sessionId": session_id})
     elif method == "session/resume":
         params = message.get("params", {})
