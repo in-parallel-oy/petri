@@ -275,6 +275,10 @@ pub struct Client {
     /// Whether the agent said the session to resume was still held: from
     /// then on, opening fails rather than start a new session.
     held:         bool,
+    /// The cumulative cost, in USD micros, of the session being resumed,
+    /// before this node: `cost` is the session's whole, and the node's own
+    /// is what it adds.
+    cost_base:    Option<u64>,
     /// The record that the session is held, written and acknowledged the
     /// first time the agent says so, before the client waits for it.
     held_record:  Option<StepEvent>,
@@ -344,6 +348,7 @@ impl Client {
             tools: BTreeMap::new(),
             held: false,
             held_record: None,
+            cost_base: None,
             usage: Usage::default(),
             cost: None,
             context: None,
@@ -412,9 +417,16 @@ impl Client {
     /// The stage's ACP metrics: the turns, the usage the session usage
     /// extension reported, and the last context window report.
     pub fn metrics(&self, turns: u64) -> BTreeMap<SmolStr, Value> {
+        // `usage_update.cost` is the session's cumulative cost: a resumed
+        // session reports what it adds since this node resumed it, or all of
+        // it when the agent's count started again below that.
+        let cost = self.cost.map(|cost| Cost {
+            usd_micros: added_cost(cost.usd_micros, self.cost_base),
+            ..cost
+        });
         let usage = Usage {
             tokens: self.usage.tokens,
-            cost:   self.cost,
+            cost,
         };
         let mut metrics = BTreeMap::from([
             ("acp.turns".into(), Value::from(turns)),
@@ -866,6 +878,12 @@ impl Client {
         }
         self.session_id = Some(session.to_string());
         self.opened = Some(Opened::New);
+        // A new session's cost starts at nothing, whatever it replaced: an
+        // agent that refused to resume a session may have reported that
+        // session's cost and context first, which are not this one's.
+        self.cost_base = None;
+        self.cost = None;
+        self.context = None;
         Ok(())
     }
 
@@ -998,6 +1016,18 @@ impl Client {
     /// it: opening never falls back to a new session.
     pub fn resuming_held(&mut self) {
         self.held = true;
+    }
+
+    /// The session to resume had cost `base` (USD micros, cumulative) before
+    /// this node: the node's metrics report only what the session adds.
+    pub fn resuming_cost(&mut self, base: Option<u64>) {
+        self.cost_base = base;
+    }
+
+    /// The session's cumulative cost, in USD micros: what the agent last
+    /// reported, else what the resumed session had cost before this node.
+    pub fn cumulative_cost(&self) -> Option<u64> {
+        self.cost.map(|cost| cost.usd_micros).or(self.cost_base)
     }
 
     /// `record` is written, and acknowledged durable, the first time the
@@ -1336,9 +1366,28 @@ fn steer_text(value: &Value) -> Option<String> {
         .or(answer.choice)
 }
 
+/// What a session whose cumulative cost is now `cost` added since it had
+/// cost `base` (USD micros): all of `cost` for a new session, or when the
+/// agent's count started again below `base`.
+fn added_cost(cost: u64, base: Option<u64>) -> u64 {
+    match base {
+        Some(base) if cost >= base => cost - base,
+        _ => cost,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_session_reports_the_cost_it_added_since_it_was_resumed() {
+        assert_eq!(added_cost(3_000_000, None), 3_000_000);
+        assert_eq!(added_cost(3_000_000, Some(2_000_000)), 1_000_000);
+        assert_eq!(added_cost(2_000_000, Some(2_000_000)), 0);
+        // The agent's count started again: its whole count is this node's.
+        assert_eq!(added_cost(500_000, Some(2_000_000)), 500_000);
+    }
 
     #[test]
     fn a_held_session_is_asked_for_again_until_the_wait_or_the_timeout_runs_out() {

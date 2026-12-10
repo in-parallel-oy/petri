@@ -42,6 +42,11 @@
 #   ACP_AUTH_RECORD         the `methodId` the client authenticated with
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
+# ACP_COST_STATE=<path> makes each `resume`-mode turn add one dollar to its
+# session's cost, kept in that file across processes, and report the
+# session's cumulative cost in a `usage_update`, as ACP defines it.
+# ACP_COST_ON_RESUME=<dollars> reports that cumulative cost for the session
+# it is asked to resume, before it answers `session/resume`.
 # ACP_SESSION_ID_FROM=<variable> answers `session/new` with that environment
 # variable's value as the session, as an agent leaking a secret would.
 #   ACP_INITIALIZE_PARAMS   the `initialize` params, as JSON
@@ -235,6 +240,21 @@ def plain_turn(message):
 
 def session_turn(message):
     text_chunk("agent_message_chunk", f"turn in {session_id}")
+    state = os.environ.get("ACP_COST_STATE")
+    if state:
+        costs = {}
+        if os.path.exists(state):
+            with open(state, encoding="utf-8") as file:
+                costs = json.load(file)
+        costs[session_id] = costs.get(session_id, 0) + 1
+        with open(state, "w", encoding="utf-8") as file:
+            json.dump(costs, file)
+        update({
+            "sessionUpdate": "usage_update",
+            "used": 1000,
+            "size": 200000,
+            "cost": {"amount": float(costs[session_id]), "currency": "USD"},
+        })
     respond(message, {"stopReason": "end_turn"})
 
 
@@ -290,6 +310,13 @@ for line in sys.stdin:
     elif method == "session/resume":
         params = message.get("params", {})
         record("ACP_RESUME_PARAMS", json.dumps(params, separators=(",", ":")))
+        if os.environ.get("ACP_COST_ON_RESUME"):
+            update({
+                "sessionUpdate": "usage_update",
+                "used": 1000,
+                "size": 200000,
+                "cost": {"amount": float(os.environ["ACP_COST_ON_RESUME"]), "currency": "USD"},
+            }, params.get("sessionId"))
         held_limit = int(os.environ.get("ACP_RESUME_HELD", "0"))
         if (
             held_limit
