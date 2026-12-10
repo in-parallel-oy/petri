@@ -853,6 +853,17 @@ impl Client {
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
+        // The session is recorded as the thread's, in the clear, for a later
+        // node and a restarted run to resume, and named in diagnostics: one
+        // that holds a secret the stage was given is refused, never used or
+        // recorded.
+        if self.stage.masker.mask(session) != session {
+            return Err(AcpError::Protocol(
+                "`session/new` returned a sessionId that contains a secret the stage was given; \
+                 it is not used or recorded"
+                    .into(),
+            ));
+        }
         self.session_id = Some(session.to_string());
         self.opened = Some(Opened::New);
         Ok(())
@@ -1037,7 +1048,7 @@ impl Client {
             .logs
             .send(StepEvent::Log {
                 stream: LogStream::Stderr,
-                line,
+                line:   self.stage.masker.mask(&line),
             })
             .await;
     }
