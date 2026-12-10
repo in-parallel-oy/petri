@@ -133,6 +133,9 @@ pub(crate) struct AcpOpen<'a> {
     /// The thread's record that `resume` is held, which the client writes,
     /// acknowledged, the first time the agent says so.
     pub held_record: Option<ir::StepEvent>,
+    /// `resume`'s cumulative cost, in USD micros, as the agent last
+    /// reported it: the node reports only what it adds.
+    pub cost:        Option<u64>,
 }
 
 /// `future`, unless the node is cancelled first (`None`). A value the host
@@ -249,6 +252,7 @@ impl Session {
                     deadline,
                     mut deferred,
                     held_record,
+                    cost,
                 } = acp;
                 let limit = deadline.zip(config.timeout_ms);
                 // A spawn cut off has no process to stop yet, or one the
@@ -303,6 +307,7 @@ impl Session {
                     if let Some(hooks) = hooks {
                         client.with_hooks(hooks).await;
                     }
+                    client.resuming_cost(cost);
                     if acp_held {
                         client.resuming_held();
                     } else if let Some(record) = held_record {
@@ -343,6 +348,15 @@ impl Session {
     pub(crate) fn acp_session(&self) -> Option<(&str, Opened)> {
         match self {
             Self::Acp(client) => client.session_id().zip(client.opened()),
+            Self::Pebble(_) => None,
+        }
+    }
+
+    /// The ACP session's cumulative cost, in USD micros: what the agent last
+    /// reported, else what a resumed session had cost before this node.
+    pub(crate) fn acp_cost(&self) -> Option<u64> {
+        match self {
+            Self::Acp(client) => client.cumulative_cost(),
             Self::Pebble(_) => None,
         }
     }

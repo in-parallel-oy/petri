@@ -721,7 +721,9 @@ session it leaves as a `StepEvent::Custom` with
 `thread`, `agent`, `session`; `session` is `null` when the node lost the
 thread, and `agent` may be `null` then too; `untouched` is `true` on a
 record of a session the node has not prompted, and `held` on one the agent
-last said it still held, which a later node resumes as held). `agent` is
+last said it still held, which a later node resumes as held;
+`cost_usd_micros`, on a record of a session, is the session's cumulative
+cost as the agent last reported it). `agent` is
 the command's program and arguments as a JSON array of strings; a record
 whose `agent` is not an array is a lost thread. Before a node opens its
 session it records its claim, and opens the session only once the run's
@@ -753,6 +755,13 @@ The thread is lost instead when that event is the re-run node's own (it
 kept the session and crashed before it finished, so the conversation
 already holds its turns, unless the record is `untouched`), or when a
 native node used the thread after it.
+An ACP agent's `usage_update.cost` is the session's cumulative cost, so a
+node that resumes a session reports, in its `acp.usage`, only what the
+session cost since the record it resumed it from (all of it if the
+agent's count is lower than that): the stages' costs sum to the
+session's. A session the agent names at `session/new` that holds one of
+the stage's secrets is refused, failing the node as any protocol error
+does, and never used or recorded.
 Fabro's own ACP backend never reuses a session; this is Petri's extension.
 
 Each resolution is a `StepEvent::Custom` with `kind = "attractor.thread"`

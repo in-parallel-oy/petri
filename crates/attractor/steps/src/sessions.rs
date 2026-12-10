@@ -31,7 +31,7 @@ use runtime::engine::Event;
 use serde_json::json;
 use steps::StepCtx;
 
-use crate::agent::{ACP_SESSION_EVENT, THREAD_EVENT};
+use crate::agent::{ACP_SESSION_COST, ACP_SESSION_EVENT, THREAD_EVENT};
 use crate::fallback::Plan;
 
 /// A resume loses the in-memory exports, including threads used by stages
@@ -98,6 +98,10 @@ pub struct AcpThread {
     ///
     /// [`AgentCommand::identity`]: crate::acp::AgentCommand::identity
     pub agent:   String,
+    /// The session's cumulative cost, in USD micros, as the agent last
+    /// reported it (`usage_update.cost` is the session's whole, not a
+    /// turn's): a node resuming the session reports only what it adds.
+    pub cost:    Option<u64>,
 }
 
 /// What a thread holds for an ACP node.
@@ -213,6 +217,7 @@ fn acp_thread_in_log<'a>(
                 let kept = AcpThread {
                     session: session.to_owned(),
                     agent,
+                    cost: value[ACP_SESSION_COST].as_u64(),
                 };
                 // An `untouched` record without `held` is an earlier
                 // version's, which wrote one only for a held session.
@@ -552,6 +557,7 @@ mod tests {
         AcpLookup::Kept(AcpThread {
             session: session.into(),
             agent:   json!(["codex-acp"]).to_string(),
+            cost:    None,
         })
     }
 
@@ -616,6 +622,7 @@ mod tests {
         let held = AcpLookup::Held(AcpThread {
             session: "s-1".into(),
             agent:   json!(["codex-acp"]).to_string(),
+            cost:    None,
         });
         assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(2)), held);
         assert_eq!(acp_thread_in_log(events.iter(), "session", &json!(3)), held);
@@ -651,6 +658,7 @@ mod tests {
         let session = AcpThread {
             session: "s-1".into(),
             agent:   json!(["codex-acp"]).to_string(),
+            cost:    None,
         };
         for round in 0..200 {
             if round % 2 == 0 {
@@ -761,6 +769,7 @@ mod tests {
         let kept = AcpThread {
             session: "s-1".into(),
             agent:   json!(["codex-acp"]).to_string(),
+            cost:    None,
         };
         let other = Some(r#"["other"]"#);
         // A thread already lost: lost again, with nothing new to record.
@@ -839,6 +848,7 @@ mod tests {
         let first = AcpThread {
             session: "s-1".into(),
             agent:   "codex-acp".into(),
+            cost:    None,
         };
         sessions.retain_acp("t", first.clone());
         assert_eq!(sessions.acp("t"), Some(first));
@@ -848,6 +858,7 @@ mod tests {
         let second = AcpThread {
             session: "s-2".into(),
             agent:   "codex-acp".into(),
+            cost:    None,
         };
         sessions.retain_acp("t", second.clone());
         assert_eq!(sessions.acp("t"), Some(second));
@@ -861,6 +872,7 @@ mod tests {
         let held = AcpThread {
             session: "s-1".into(),
             agent:   "codex-acp".into(),
+            cost:    None,
         };
         sessions.retain_held_acp("t", held.clone());
         assert_eq!(sessions.acp("t"), Some(held.clone()));
@@ -881,6 +893,7 @@ mod tests {
         sessions.retain_acp("t", AcpThread {
             session: "s-1".into(),
             agent:   "codex-acp".into(),
+            cost:    None,
         });
         assert!(sessions.take("t").is_none());
         assert!(sessions.lost("t"), "a native node degrades");
