@@ -187,6 +187,12 @@ pub const THREAD_EVENT: &str = "attractor.thread";
 /// the thread's conversation from the last one (`crate::sessions`).
 pub const ACP_SESSION_EVENT: &str = "attractor.thread.acp_session";
 
+/// The field of an [`ACP_SESSION_EVENT`] that keeps a session holding the
+/// session's cumulative cost, in USD micros, as the agent last reported it,
+/// so a node resuming it, in this run or a restarted one, reports only the
+/// cost it adds.
+pub const ACP_SESSION_COST: &str = "cost_usd_micros";
+
 /// The `kind` of the `StepEvent::Custom` payload an agent node emits when a
 /// host's interrupt stopped its current model turn, on either backend:
 /// `{ kind, node, firing, attempt, backend, session }`. The session stays
@@ -502,6 +508,9 @@ impl AgentStep {
         // The agent last said the session was still held, and no node has
         // touched it since.
         let mut acp_held = false;
+        // The resumed session's cumulative cost, which the node does not
+        // report as its own.
+        let mut acp_cost: Option<u64> = None;
         if let Some(agent) = &acp_agent
             && resolved.fidelity == Fidelity::Full
             && let Some(thread) = resolved.thread.clone()
@@ -515,9 +524,13 @@ impl AgentStep {
                 Took::Session
             });
             match taken {
-                AcpLookup::Kept(kept) if &kept.agent == agent => acp_resume = Some(kept.session),
+                AcpLookup::Kept(kept) if &kept.agent == agent => {
+                    acp_cost = kept.cost;
+                    acp_resume = Some(kept.session);
+                }
                 AcpLookup::Held(kept) if &kept.agent == agent => {
                     acp_held = true;
+                    acp_cost = kept.cost;
                     acp_resume = Some(kept.session);
                 }
                 // Another agent's conversation is lost to this one: the new
@@ -603,7 +616,9 @@ impl AgentStep {
                 &config.node,
                 thread,
                 acp_agent.as_deref(),
-                acp_resume.as_deref().map(|session| (session, acp_held)),
+                acp_resume
+                    .as_deref()
+                    .map(|session| (session, acp_held, acp_cost)),
             );
             let claim = async {
                 match deadline {
@@ -623,6 +638,7 @@ impl AgentStep {
                 let kept = AcpThread {
                     session: session.clone(),
                     agent:   agent.clone(),
+                    cost:    acp_cost,
                 };
                 keep_untouched_acp_thread(
                     ctx,
@@ -675,6 +691,7 @@ impl AgentStep {
                 acp_agent.as_deref()?,
                 acp_resume.as_deref()?,
                 true,
+                acp_cost,
             ))
         });
         let acp = AcpOpen {
@@ -683,6 +700,7 @@ impl AgentStep {
             deadline,
             deferred,
             held_record,
+            cost: acp_cost,
         };
         let open = Box::pin(Session::open(&config, ctx, resume, acp));
         let opened = open.await;
@@ -715,6 +733,7 @@ impl AgentStep {
                         let kept = AcpThread {
                             session: session.clone(),
                             agent:   agent.clone(),
+                            cost:    acp_cost,
                         };
                         keep_untouched_acp_thread(
                             ctx,
@@ -774,6 +793,7 @@ impl AgentStep {
                 matches!(opened, Opened::Resumed).then(|| AcpThread {
                     session: id.to_owned(),
                     agent:   acp_agent.clone().unwrap_or_default(),
+                    cost:    session.acp_cost(),
                 })
             });
             let _ = session
@@ -872,6 +892,7 @@ impl AgentStep {
             let session = AcpThread {
                 session: id.to_owned(),
                 agent:   agent.clone(),
+                cost:    session.acp_cost(),
             };
             keep_acp_thread(
                 ctx,
@@ -971,7 +992,12 @@ async fn keep_acp_thread(
         }
     }
     let session = kept.as_ref().map(|kept| kept.session.as_str());
-    let event = acp_session_event(ctx.firing, ctx.attempt, node, thread, agent, session);
+    let mut event = acp_session_event(ctx.firing, ctx.attempt, node, thread, agent, session);
+    if let (ir::StepEvent::Custom(value), Some(cost)) =
+        (&mut event, kept.as_ref().and_then(|kept| kept.cost))
+    {
+        value[ACP_SESSION_COST] = json!(cost);
+    }
     let _ = ctx.logs.send(event).await;
 }
 
@@ -1005,6 +1031,7 @@ async fn keep_untouched_acp_thread(
         &kept.agent,
         &kept.session,
         held,
+        kept.cost,
     );
     let _ = time::timeout(ctx.env.grace(), ctx.logs.send_acked(event)).await;
 }
@@ -1072,11 +1099,11 @@ async fn claim_acp_thread(
     node: &str,
     thread: &str,
     agent: Option<&str>,
-    untouched: Option<(&str, bool)>,
+    untouched: Option<(&str, bool, Option<u64>)>,
 ) -> Result<(), ProgressError> {
     let event = match (agent, untouched) {
-        (Some(agent), Some((session, held))) => {
-            untouched_session_event(firing, attempt, node, thread, agent, session, held)
+        (Some(agent), Some((session, held, cost))) => {
+            untouched_session_event(firing, attempt, node, thread, agent, session, held, cost)
         }
         _ => acp_session_event(firing, attempt, node, thread, agent, None),
     };
@@ -1103,11 +1130,15 @@ fn untouched_session_event(
     agent: &str,
     session: &str,
     held: bool,
+    cost: Option<u64>,
 ) -> ir::StepEvent {
     let mut event = acp_session_event(firing, attempt, node, thread, Some(agent), Some(session));
     if let ir::StepEvent::Custom(value) = &mut event {
         value["untouched"] = json!(true);
         value["held"] = json!(held);
+        if let Some(cost) = cost {
+            value[ACP_SESSION_COST] = json!(cost);
+        }
     }
     event
 }

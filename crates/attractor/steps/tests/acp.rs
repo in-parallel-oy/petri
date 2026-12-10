@@ -2205,3 +2205,115 @@ async fn a_session_id_holding_a_secret_is_refused_and_never_recorded() {
         "{output}"
     );
 }
+
+/// The cost a node's `acp.usage` reports, in USD micros.
+fn cost_of(report: &ExecutionReport, node: &str) -> Option<u64> {
+    report
+        .state
+        .history()
+        .iter()
+        .rfind(|row| row.name == node)
+        .and_then(|row| row.outcome.metrics.custom.get("acp.usage"))
+        .and_then(|usage| usage["cost"]["usd_micros"].as_u64())
+}
+
+/// A three-node thread whose agent reports its session's cumulative cost,
+/// one dollar more each turn.
+fn costed_graph(dir: &RunDir) -> Graph {
+    let agent = scripted_agent(dir);
+    let state = dir.path().join("costs.json");
+    let command = format!("python3 {}", agent.display());
+    with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="First", fidelity="full", thread_id="t", acp.command="{command}"]
+            b [prompt="Second", fidelity="full", thread_id="t", acp.command="{command}"]
+            c [prompt="Third", fidelity="full", thread_id="t", acp.command="{command}"]
+            start -> a -> b -> c -> exit
+        }}"#
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", "1"),
+            ("ACP_COST_STATE", state.to_str().expect("utf-8")),
+        ],
+    )
+}
+
+/// `usage_update.cost` is the session's cumulative cost: each node resuming
+/// the session reports only what it adds, so the stages' costs sum to the
+/// session's, also when a node resumes it from the log after a crash.
+#[tokio::test]
+async fn a_resumed_session_reports_only_the_cost_it_adds() {
+    let dir = RunDir::new("acp-thread-cost");
+    let graph = costed_graph(&dir);
+    let report = run(&dir, graph.clone(), MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let first = session_of_turn(&report, "a");
+    assert_eq!(session_of_turn(&report, "c"), first);
+    for node in ["a", "b", "c"] {
+        assert_eq!(cost_of(&report, node), Some(1_000_000), "{node}");
+    }
+    // The session's cost after `c` is three dollars, which the stages sum to.
+    let records = |report: &ExecutionReport| -> Vec<(usize, Value)> {
+        report
+            .state
+            .log
+            .records()
+            .iter()
+            .enumerate()
+            .filter_map(|(at, record)| match &record.event {
+                Event::StepProgressRecorded {
+                    ev: StepEvent::Custom(value),
+                    ..
+                } if value["kind"] == "attractor.thread.acp_session" => Some((at, value.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    // `b` keeps the session at what it has cost so far, and `c` claims it
+    // at that cost before opening it.
+    let kept = records(&report)
+        .into_iter()
+        .rfind(|(_, value)| {
+            value["node"] == "b"
+                && value["session"].is_string()
+                && value["untouched"] != json!(true)
+        })
+        .expect("b keeps the session")
+        .1;
+    assert_eq!(kept["cost_usd_micros"], json!(2_000_000), "{kept}");
+    let (cut, claim) = records(&report)
+        .into_iter()
+        .find(|(_, value)| value["node"] == "c" && value["untouched"] == json!(true))
+        .expect("c claims the session");
+    assert_eq!(claim["cost_usd_micros"], json!(2_000_000), "{claim}");
+    // A run that crashes once `c` claimed the session resumes it from the
+    // log, which carries its cost.
+    let log = &report.state.log;
+    let truncated = EventLog::try_from_records(log.version(), log.records()[..=cut].to_vec())
+        .expect("a prefix of the log");
+    let (driver, _) = runtime(&dir, MapSecrets::empty())
+        .resume_driver(graph, truncated)
+        .expect("resumes");
+    let report = driver.run().await;
+    assert_eq!(report.status, RunStatus::Success);
+    assert_eq!(session_of_turn(&report, "c"), first);
+    // The crashed `c` spent a dollar in the session before the crash: the
+    // session has cost four in all, and the run's stages sum to that, the
+    // re-run `c` reporting what the session added since `b` kept it.
+    assert_eq!(cost_of(&report, "c"), Some(2_000_000));
+    let total: u64 = ["a", "b", "c"]
+        .iter()
+        .filter_map(|node| cost_of(&report, node))
+        .sum();
+    assert_eq!(total, 4_000_000);
+}
