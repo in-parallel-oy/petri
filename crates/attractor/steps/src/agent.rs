@@ -793,7 +793,10 @@ impl AgentStep {
                 matches!(opened, Opened::Resumed).then(|| AcpThread {
                     session: id.to_owned(),
                     agent:   acp_agent.clone().unwrap_or_default(),
-                    cost:    session.acp_cost(),
+                    // The cost it was resumed at: the node reports no
+                    // usage, so what the agent reported since is the next
+                    // node's to report.
+                    cost:    acp_cost,
                 })
             });
             let _ = session

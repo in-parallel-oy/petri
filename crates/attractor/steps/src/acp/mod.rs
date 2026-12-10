@@ -878,8 +878,12 @@ impl Client {
         }
         self.session_id = Some(session.to_string());
         self.opened = Some(Opened::New);
-        // A new session's cost starts at nothing, whatever it replaced.
+        // A new session's cost starts at nothing, whatever it replaced: an
+        // agent that refused to resume a session may have reported that
+        // session's cost and context first, which are not this one's.
         self.cost_base = None;
+        self.cost = None;
+        self.context = None;
         Ok(())
     }
 

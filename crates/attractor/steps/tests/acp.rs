@@ -2317,3 +2317,32 @@ async fn a_resumed_session_reports_only_the_cost_it_adds() {
         .sum();
     assert_eq!(total, 4_000_000);
 }
+
+/// A node whose agent reports the cost of the session it was asked to
+/// resume, then refuses it, reports none of that cost for the new session
+/// it starts instead.
+#[tokio::test]
+async fn a_new_session_after_a_refused_resume_reports_none_of_the_old_cost() {
+    let dir = RunDir::new("acp-thread-cost-refused");
+    let mut graph = costed_graph(&dir);
+    let script = scripted_agent(&dir);
+    node_config(&mut graph, "c")["acp"] = json!({ "config": {
+        "command": "python3",
+        "args": [script.to_str().expect("utf-8")],
+        "env": {
+            "ACP_RESUME_REFUSE": "1",
+            "ACP_COST_ON_RESUME": "2",
+            "ACP_COST_STATE": "",
+        },
+    }});
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert_ne!(session_of_turn(&report, "c"), session_of_turn(&report, "a"));
+    assert_eq!(cost_of(&report, "b"), Some(1_000_000));
+    assert_eq!(cost_of(&report, "c"), None);
+}
