@@ -285,12 +285,24 @@ impl SandboxExecutor {
                 SERVICES_DIR.to_owned()
             };
             expose_services(&mut env_overrides, &ambient, &root);
+            let mut service_env = env_overrides.clone();
+            for (key, secret) in services.secret_env() {
+                match resolve_secret(secret, ctx) {
+                    Ok(value) => {
+                        service_env.insert(key.into(), value.into());
+                    }
+                    Err(error) => {
+                        acquired.release().await;
+                        return Err(error);
+                    }
+                }
+            }
             services.attach(
                 lease,
                 scope.workspace_id.as_str(),
                 sandbox,
                 &workspace,
-                &env_overrides,
+                &service_env,
                 &self.gate,
             );
         }
