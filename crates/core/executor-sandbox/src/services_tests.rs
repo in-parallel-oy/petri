@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use executor::{
-    AcquireContext, EnvError, Executor, Retention, SandboxLeaseId, ScopeOutcome, ScopeSpec,
+    AcquireContext, EnvError, Executor, MapSecrets, NoProgress, Retention, SandboxLeaseId,
+    ScopeOutcome, ScopeSpec,
 };
 use sandbox_driver::{
     Capabilities, EventContext, Exec, ExecControls, ExecResult, ExecSpec, ExecStreamingResult,
@@ -379,7 +380,6 @@ async fn held_before(root: &Path, names: &[&str]) -> bool {
             name:    (*name).to_owned(),
             command: "true".to_owned(),
             ready:   None,
-            env:     BTreeMap::new(),
         })
         .collect();
     let spec = held_before_spec(&root.to_string_lossy(), &services);
@@ -700,7 +700,6 @@ impl Fixture {
                     probe:   ReadyProbe::Http("http://127.0.0.1:4000/health".to_owned()),
                     timeout: wait,
                 }),
-                env:     BTreeMap::from([("APP_TOKEN".to_owned(), "service-only".to_owned())]),
             }])),
         }
     }
@@ -732,6 +731,66 @@ fn scope() -> ScopeSpec {
 
 fn managed() -> AcquireContext {
     AcquireContext::bare().with_lease(LEASE)
+}
+
+#[tokio::test]
+async fn the_services_secret_variables_resolve_at_acquire_for_them_alone() {
+    let fixture = Fixture::new(None);
+    let services = Arc::new(
+        RunServices::new(fixture.services.services().to_vec()).with_secret_env(BTreeMap::from([(
+            "APP_TOKEN".to_owned(),
+            "APP_KEY".to_owned(),
+        )])),
+    );
+    let executor = fixture.executor(&services);
+    let mut scope = scope();
+    scope.env.insert("APP_TOKEN".into(), "scope".into());
+    let ctx = AcquireContext::new(
+        Arc::new(MapSecrets::from_pairs(&[("APP_KEY", "from-the-vault")])),
+        Arc::new(NoProgress),
+    )
+    .with_lease(LEASE);
+    let handle = executor
+        .acquire(&scope, &ctx)
+        .await
+        .expect("the sandbox is created");
+    services.scope_ready(WORKSPACE).await;
+    services.prepared().await;
+    eventually(5, "the held exec", || fixture.execs() == 1).await;
+
+    let spec = fixture
+        .world
+        .specs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)[0]
+        .clone();
+    assert_eq!(
+        spec.env.get("APP_TOKEN").map(String::as_str),
+        Some("from-the-vault")
+    );
+    assert_eq!(
+        handle.exec().ambient_env("APP_TOKEN").as_deref(),
+        Some("scope")
+    );
+    assert_eq!(ctx.secrets().masker().mask("from-the-vault"), "***");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn a_services_secret_the_run_lacks_fails_acquire_naming_it() {
+    let fixture = Fixture::new(None);
+    let services = Arc::new(
+        RunServices::new(fixture.services.services().to_vec()).with_secret_env(BTreeMap::from([(
+            "APP_TOKEN".to_owned(),
+            "APP_KEY".to_owned(),
+        )])),
+    );
+    let error = fixture
+        .executor(&services)
+        .acquire(&scope(), &managed())
+        .await
+        .expect_err("acquire fails");
+    assert!(error.to_string().contains("APP_KEY"), "{error}");
 }
 
 #[tokio::test]
@@ -780,11 +839,6 @@ async fn services_start_once_prepare_is_done_and_the_workspace_is_in_place() {
         Some("/usr/bin:/bin:/tmp/fabro-services/.bin")
     );
     assert!(spec.env.contains_key("FABRO_SERVICE_CLI"));
-    // The service's own variables reach its supervisor.
-    assert_eq!(
-        spec.env.get("APP_TOKEN").map(String::as_str),
-        Some("service-only")
-    );
     // Every workload command finds `fabro-service` on its PATH too.
     let workload = handle.exec();
     assert_eq!(
@@ -792,19 +846,6 @@ async fn services_start_once_prepare_is_done_and_the_workspace_is_in_place() {
         Some("/usr/bin:/bin:/tmp/fabro-services/.bin")
     );
     drop(handle);
-}
-
-#[test]
-fn a_services_debug_names_its_variables_and_never_their_values() {
-    let service = RunService {
-        name:    "app".to_owned(),
-        command: "bin/dev".to_owned(),
-        ready:   None,
-        env:     BTreeMap::from([("APP_TOKEN".to_owned(), "sk-secret-value".to_owned())]),
-    };
-    let shown = format!("{service:?}");
-    assert!(shown.contains("APP_TOKEN"), "{shown}");
-    assert!(!shown.contains("sk-secret-value"), "{shown}");
 }
 
 #[tokio::test]

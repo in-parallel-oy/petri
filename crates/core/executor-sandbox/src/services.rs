@@ -76,30 +76,13 @@ const HELD_BEFORE: &str =
     r#"for name; do [ -f "${FABRO_SERVICES_DIR:?}/$name/status" ] && exit 0; done; exit 1"#;
 
 /// One declared service.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunService {
     /// `[a-z0-9-]`: its directory and its name in `fabro-service`.
     pub name:    String,
     /// A foreground command, run with `sh -c` in the workspace.
     pub command: String,
     pub ready:   Option<ServiceReady>,
-    /// The service's own variables, over a workload command's environment.
-    /// The host resolves them, secrets included, and registers any secret
-    /// with the run's masker: only the supervisor's state lines reach the
-    /// run log, so a value here stays in the sandbox. `Debug` names the
-    /// keys and never a value.
-    pub env:     BTreeMap<String, String>,
-}
-
-impl fmt::Debug for RunService {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunService")
-            .field("name", &self.name)
-            .field("command", &self.command)
-            .field("ready", &self.ready)
-            .field("env", &self.env.keys().collect::<Vec<_>>())
-            .finish()
-    }
 }
 
 /// What says a started service is up, and how long the first stage after
@@ -160,16 +143,21 @@ impl ServiceState {
 /// lease, shared by the executors of the run and the host that says when
 /// they may start.
 pub struct RunServices {
-    services: Vec<RunService>,
+    services:   Vec<RunService>,
+    /// Variable name to secret name: resolved at acquire, through the run's
+    /// secret provider, into every service's environment and no workload
+    /// command's.
+    secret_env: BTreeMap<String, String>,
     /// The run's prepare steps are done: set once, never cleared.
-    prepared: AtomicBool,
-    leases:   Mutex<HashMap<SandboxLeaseId, Held>>,
+    prepared:   AtomicBool,
+    leases:     Mutex<HashMap<SandboxLeaseId, Held>>,
 }
 
 impl fmt::Debug for RunServices {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunServices")
             .field("services", &self.services)
+            .field("secret_env", &self.secret_env)
             .field("prepared", &self.prepared.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
@@ -210,13 +198,25 @@ impl RunServices {
     pub fn new(services: Vec<RunService>) -> Self {
         Self {
             services,
+            secret_env: BTreeMap::new(),
             prepared: AtomicBool::new(false),
             leases: Mutex::new(HashMap::new()),
         }
     }
 
+    /// The services' secret variables: variable name to secret name.
+    #[must_use]
+    pub fn with_secret_env(mut self, secret_env: BTreeMap<String, String>) -> Self {
+        self.secret_env = secret_env;
+        self
+    }
+
     pub fn services(&self) -> &[RunService] {
         &self.services
+    }
+
+    pub fn secret_env(&self) -> &BTreeMap<String, String> {
+        &self.secret_env
     }
 
     /// The run's prepare steps are done. Starts the services in every
@@ -421,9 +421,6 @@ impl Held {
             spec = spec.args(ready.probe.args());
         }
         for (key, value) in &self.env {
-            spec = spec.env_var(key.as_str(), value.as_str());
-        }
-        for (key, value) in &service.env {
             spec = spec.env_var(key.as_str(), value.as_str());
         }
         spec.env_var("FABRO_SERVICE_CLI", CLI)
