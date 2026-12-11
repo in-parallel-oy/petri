@@ -143,16 +143,21 @@ impl ServiceState {
 /// lease, shared by the executors of the run and the host that says when
 /// they may start.
 pub struct RunServices {
-    services: Vec<RunService>,
+    services:   Vec<RunService>,
+    /// Variable name to secret name: resolved at acquire, through the run's
+    /// secret provider, into every service's environment and no workload
+    /// command's.
+    secret_env: BTreeMap<String, String>,
     /// The run's prepare steps are done: set once, never cleared.
-    prepared: AtomicBool,
-    leases:   Mutex<HashMap<SandboxLeaseId, Held>>,
+    prepared:   AtomicBool,
+    leases:     Mutex<HashMap<SandboxLeaseId, Held>>,
 }
 
 impl fmt::Debug for RunServices {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunServices")
             .field("services", &self.services)
+            .field("secret_env", &self.secret_env)
             .field("prepared", &self.prepared.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
@@ -193,13 +198,25 @@ impl RunServices {
     pub fn new(services: Vec<RunService>) -> Self {
         Self {
             services,
+            secret_env: BTreeMap::new(),
             prepared: AtomicBool::new(false),
             leases: Mutex::new(HashMap::new()),
         }
     }
 
+    /// The services' secret variables: variable name to secret name.
+    #[must_use]
+    pub fn with_secret_env(mut self, secret_env: BTreeMap<String, String>) -> Self {
+        self.secret_env = secret_env;
+        self
+    }
+
     pub fn services(&self) -> &[RunService] {
         &self.services
+    }
+
+    pub fn secret_env(&self) -> &BTreeMap<String, String> {
+        &self.secret_env
     }
 
     /// The run's prepare steps are done. Starts the services in every
