@@ -379,6 +379,7 @@ async fn held_before(root: &Path, names: &[&str]) -> bool {
             name:    (*name).to_owned(),
             command: "true".to_owned(),
             ready:   None,
+            env:     BTreeMap::new(),
         })
         .collect();
     let spec = held_before_spec(&root.to_string_lossy(), &services);
@@ -699,6 +700,7 @@ impl Fixture {
                     probe:   ReadyProbe::Http("http://127.0.0.1:4000/health".to_owned()),
                     timeout: wait,
                 }),
+                env:     BTreeMap::from([("APP_TOKEN".to_owned(), "service-only".to_owned())]),
             }])),
         }
     }
@@ -778,6 +780,11 @@ async fn services_start_once_prepare_is_done_and_the_workspace_is_in_place() {
         Some("/usr/bin:/bin:/tmp/fabro-services/.bin")
     );
     assert!(spec.env.contains_key("FABRO_SERVICE_CLI"));
+    // The service's own variables reach its supervisor.
+    assert_eq!(
+        spec.env.get("APP_TOKEN").map(String::as_str),
+        Some("service-only")
+    );
     // Every workload command finds `fabro-service` on its PATH too.
     let workload = handle.exec();
     assert_eq!(
@@ -785,6 +792,19 @@ async fn services_start_once_prepare_is_done_and_the_workspace_is_in_place() {
         Some("/usr/bin:/bin:/tmp/fabro-services/.bin")
     );
     drop(handle);
+}
+
+#[test]
+fn a_services_debug_names_its_variables_and_never_their_values() {
+    let service = RunService {
+        name:    "app".to_owned(),
+        command: "bin/dev".to_owned(),
+        ready:   None,
+        env:     BTreeMap::from([("APP_TOKEN".to_owned(), "sk-secret-value".to_owned())]),
+    };
+    let shown = format!("{service:?}");
+    assert!(shown.contains("APP_TOKEN"), "{shown}");
+    assert!(!shown.contains("sk-secret-value"), "{shown}");
 }
 
 #[tokio::test]

@@ -76,13 +76,30 @@ const HELD_BEFORE: &str =
     r#"for name; do [ -f "${FABRO_SERVICES_DIR:?}/$name/status" ] && exit 0; done; exit 1"#;
 
 /// One declared service.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RunService {
     /// `[a-z0-9-]`: its directory and its name in `fabro-service`.
     pub name:    String,
     /// A foreground command, run with `sh -c` in the workspace.
     pub command: String,
     pub ready:   Option<ServiceReady>,
+    /// The service's own variables, over a workload command's environment.
+    /// The host resolves them, secrets included, and registers any secret
+    /// with the run's masker: only the supervisor's state lines reach the
+    /// run log, so a value here stays in the sandbox. `Debug` names the
+    /// keys and never a value.
+    pub env:     BTreeMap<String, String>,
+}
+
+impl fmt::Debug for RunService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunService")
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("ready", &self.ready)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// What says a started service is up, and how long the first stage after
@@ -404,6 +421,9 @@ impl Held {
             spec = spec.args(ready.probe.args());
         }
         for (key, value) in &self.env {
+            spec = spec.env_var(key.as_str(), value.as_str());
+        }
+        for (key, value) in &service.env {
             spec = spec.env_var(key.as_str(), value.as_str());
         }
         spec.env_var("FABRO_SERVICE_CLI", CLI)
