@@ -659,6 +659,19 @@ native export once an ACP node has used the thread, or an ACP session once a
 native node has, no longer has the latest turns, so the node reads `full` as
 `summary:high` instead, after a restart too.
 
+An agent node's `prompt_source="context.K"` names a context key whose value
+is the node's message, a person's answer to a gate (`human.gate.text`), say.
+A node that continues a conversation, on either backend, sends that text
+alone, exactly as the context holds it (a value that is not a string as
+JSON, one stored by reference read back whole): the conversation already
+has the node's instructions. A node that starts one sends its preamble, its
+`prompt`, then the text. While the key holds nothing (no value, or blank
+text) the node sends its `prompt`, as a node without the attribute always
+does. The text is read when the node runs; it is not a template, and no
+skill in it is expanded. An empty key is `attractor.bad_prompt_source`, and
+the attribute is inert on every other kind of node. Fabro has no such
+attribute.
+
 An ACP agent keeps its conversation itself, in the scope, so the thread
 keeps only the agent's root session id and the agent command (program and
 arguments) that owns it. A later ACP node at effective `full` on the thread

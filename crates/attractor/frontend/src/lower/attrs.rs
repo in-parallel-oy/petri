@@ -119,6 +119,7 @@ pub(super) const NODE: &[&str] = &[
     "type",
     "backend",
     "prompt",
+    "prompt_source",
     "script",
     "language",
     "for_each",

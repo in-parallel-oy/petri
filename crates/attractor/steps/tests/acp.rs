@@ -690,6 +690,135 @@ async fn an_agent_that_cannot_resume_gives_a_new_session_from_the_preamble() {
     }
 }
 
+/// What a later node on the thread is sent when it names its message in the
+/// context: `ask` stands where a human gate would, and sets the text.
+async fn prompts_with_a_message(name: &str, resumable: &str, message: &Value) -> Vec<String> {
+    let dir = RunDir::new(name);
+    let agent = scripted_agent(&dir);
+    let log = dir.path().join("prompts.jsonl");
+    let updates = dir.path().join("updates.json");
+    let answer = json!({ "context_updates": { "human.gate.text": message } });
+    fs::write(&updates, answer.to_string()).expect("write the answer");
+    let graph = with_env(
+        lower(&format!(
+            r#"digraph T {{
+            graph [goal="Greet", backend="acp", acp.command="python3 {agent}"]
+            node [fidelity="full", thread_id="t"]
+            start [shape=Mdiamond]
+            exit [shape=Msquare]
+            a [prompt="Rules", prompt_source="context.human.gate.text"]
+            ask [shape=parallelogram, script="cat {updates}", output_schema="routing"]
+            b [prompt="Rules", prompt_source="context.human.gate.text"]
+            c [prompt="Plain"]
+            start -> a -> ask -> b -> c -> exit
+        }}"#,
+            agent = agent.display(),
+            updates = updates.display(),
+        )),
+        &[
+            ("ACP_MODE", "resume"),
+            ("ACP_RESUMABLE", resumable),
+            ("ACP_PROMPT_LOG", log.to_str().expect("utf-8")),
+        ],
+    );
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    fs::read_to_string(&log)
+        .expect("the agent was prompted")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON string"))
+        .collect()
+}
+
+/// A node with a `prompt_source` that continues the thread's conversation
+/// sends the text exactly, with nothing around it. Before the key holds
+/// anything the node sends its prompt, and a node without the attribute is
+/// sent its own prompt whatever the key holds.
+#[tokio::test]
+async fn a_continued_conversation_is_sent_the_context_text_alone() {
+    let text = "  Approve it: \"ship\" {{ goal }}\n\n/not-a-rule $skill\n";
+    let prompts = prompts_with_a_message("acp-prompt-source", "1", &json!(text)).await;
+    assert_eq!(prompts, ["Rules", text, "Plain"]);
+}
+
+/// A new conversation has not seen the instructions, so the text follows
+/// them: the preamble, the prompt, the text.
+#[tokio::test]
+async fn a_new_conversation_is_sent_the_prompt_and_the_context_text() {
+    let prompts = prompts_with_a_message("acp-prompt-source-new", "0", &json!("Ship it")).await;
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert_eq!(prompts[0], "Rules");
+    let preamble = prompts[1]
+        .strip_suffix("Rules\n\nShip it")
+        .unwrap_or_else(|| panic!("prompt, then text: {}", prompts[1]));
+    assert!(!preamble.is_empty(), "a summary comes first");
+}
+
+/// A key that holds nothing to say leaves the node its prompt, and a value
+/// that is not text is sent as JSON.
+#[tokio::test]
+async fn a_blank_context_text_leaves_the_prompt() {
+    let blank = prompts_with_a_message("acp-prompt-source-blank", "1", &json!(" \n")).await;
+    assert_eq!(blank, ["Rules", "Rules", "Plain"]);
+    let value = prompts_with_a_message("acp-prompt-source-json", "1", &json!({"n": 1})).await;
+    assert_eq!(value, ["Rules", r#"{"n":1}"#, "Plain"]);
+}
+
+/// A text too large to keep inline, which the context stores by reference,
+/// is sent whole.
+#[tokio::test]
+async fn a_large_context_text_is_sent_whole() {
+    let text = "long task ".repeat(12_000);
+    let prompts = prompts_with_a_message("acp-prompt-source-large", "1", &json!(text)).await;
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1] == text, "sent {} bytes", prompts[1].len());
+}
+
+/// The native backend follows the same rule on a retained conversation.
+#[tokio::test]
+async fn a_retained_native_conversation_is_sent_the_context_text_alone() {
+    let dir = RunDir::new("native-prompt-source");
+    let updates = dir.path().join("updates.json");
+    fs::write(&updates, r#"{"context_updates":{"next":"Ship it"}}"#).expect("write the answer");
+    let (client, provider) = scripted_client(vec![
+        ScriptedCall::response(text_response("one")),
+        ScriptedCall::response(text_response("two")),
+    ]);
+    let graph = lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", default_model="test/model", backend="api"]
+        node [fidelity="full", thread_id="t"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [prompt="The rules", prompt_source="next"]
+        ask [shape=parallelogram, script="cat {}", output_schema="routing"]
+        b [prompt="The rules", prompt_source="next"]
+        start -> a -> ask -> b -> exit
+    }}"#,
+        updates.display()
+    ));
+    let report = runtime(&dir, MapSecrets::empty())
+        .capability(PebbleClient(client))
+        .run(graph)
+        .await
+        .expect("replay is byte-identical");
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let requests = provider.requests();
+    let last = serde_json::to_string(&requests[1]).expect("a request serializes");
+    assert_eq!(last.matches("The rules").count(), 1, "{last}");
+    assert_eq!(last.matches("Ship it").count(), 1, "{last}");
+}
+
 /// A node running another agent than the one holding the thread's session
 /// starts a new session and does not try to resume the other agent's: the
 /// conversation is lost to it, so it reads `full` as `summary:high` and

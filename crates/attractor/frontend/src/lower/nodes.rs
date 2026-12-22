@@ -294,6 +294,21 @@ impl Ctx<'_> {
             config.insert("prompt".into(), Value::String(prompt));
         }
         let is_prompt = kind != Kind::Agent;
+        if !is_prompt && let Some(source) = node.attrs.text("prompt_source") {
+            let key = source.strip_prefix("context.").unwrap_or(&source).trim();
+            if key.is_empty() {
+                self.diags.error(
+                    "attractor.bad_prompt_source",
+                    node.attrs.span_of("prompt_source", &node.span),
+                    format!(
+                        "`prompt_source` must name a context key such as `context.output`, not \
+                         `{source}`"
+                    ),
+                );
+            } else {
+                config.insert("prompt_source".into(), Value::String(key.to_owned()));
+            }
+        }
         let backend = node
             .attrs
             .text("backend")

@@ -51,6 +51,8 @@
 # variable's value as the session, as an agent leaking a secret would.
 #   ACP_INITIALIZE_PARAMS   the `initialize` params, as JSON
 #   ACP_PROMPT_RECORD       the session of a `session/prompt`
+#   ACP_PROMPT_LOG          each prompt's text, one JSON string a line, added
+#                           to across processes
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
 import json
 import os
@@ -350,6 +352,10 @@ for line in sys.stdin:
         respond(message, {})
     elif method == "session/prompt":
         record("ACP_PROMPT_RECORD", str(message.get("params", {}).get("sessionId")))
+        if os.environ.get("ACP_PROMPT_LOG"):
+            blocks = message.get("params", {}).get("prompt", [])
+            with open(os.environ["ACP_PROMPT_LOG"], "a", encoding="utf-8") as file:
+                file.write(json.dumps("".join(block.get("text", "") for block in blocks)) + "\n")
         if mode == "tools":
             tools_turn(message)
         elif mode == "subagents":

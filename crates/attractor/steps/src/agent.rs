@@ -163,6 +163,11 @@ pub struct AgentConfig {
     /// branch step. Appended after the prompt, as Fabro appends it.
     #[serde(default)]
     pub item_data:            Option<String>,
+    /// The context key whose value is the node's message (`prompt_source`):
+    /// a conversation the node continues gets that text alone, a new one
+    /// gets it after the prompt. Absent unless the node names a key.
+    #[serde(default)]
+    pub prompt_source:        Option<String>,
     #[serde(default)]
     pub nodes:                Value,
 }
@@ -254,10 +259,43 @@ impl AgentConfig {
         )
     }
 
+    /// The text `prompt_source` names in the run context: a string as it is,
+    /// anything else as JSON, a value the context stores by reference read
+    /// back whole. `None` when the node names no key, or the key holds
+    /// nothing yet (no value, or blank text).
+    async fn message(&self, store: Option<&OutputStore>) -> Option<String> {
+        let mut value = self.kv.get(self.prompt_source.as_deref()?)?.clone();
+        if let Some(store) = store {
+            value = blobs::hydrate(value, store.0.as_ref()).await;
+        }
+        let text = match value {
+            Value::Null => return None,
+            Value::String(text) => text,
+            other => other.to_string(),
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     /// The prompt as the agent receives it: the preamble for `fidelity`,
     /// the node's prompt, the contract. The node's prompt stays separate so
     /// only it is open to skill expansion.
-    fn session_prompt(&self, fidelity: Fidelity, run_id: &str, contract: &Contract) -> Prompt {
+    ///
+    /// `message` is the `prompt_source` text. It follows the prompt, or, in a
+    /// conversation the node `continued`, which already holds its
+    /// instructions, is the whole message. It is run data, so no skill in it
+    /// is expanded.
+    fn session_prompt(
+        &self,
+        fidelity: Fidelity,
+        run_id: &str,
+        contract: &Contract,
+        message: Option<String>,
+        continued: bool,
+    ) -> Prompt {
+        if continued && let Some(mut message) = message {
+            message.push_str(&contract.prompt_suffix());
+            return Prompt::Generated(message);
+        }
         let stages: Vec<StageInfo> = fidelity::stages(&self.stages);
         let preamble = Preamble {
             goal: &self.goal,
@@ -273,6 +311,10 @@ impl AgentConfig {
             // the target for one item.
             after.push_str("\n\n");
             after.push_str(item);
+        }
+        if let Some(message) = message {
+            after.push_str("\n\n");
+            after.push_str(&message);
         }
         after.push_str(&contract.prompt_suffix());
         Prompt::Authored {
@@ -370,9 +412,11 @@ impl AgentStep {
         recorded: &mut bool,
         took: &mut Option<Took>,
     ) -> Outcome {
-        if let Some(store) = ctx.capability::<OutputStore>() {
+        let store = ctx.capability::<OutputStore>();
+        if let Some(store) = &store {
             blobs::restore_fabro_view(&mut config.kv, &mut config.nodes, store.0.as_ref()).await;
         }
+        let message = config.message(store.as_deref()).await;
         let on_failure = config.on_failure;
         let on_retries_exhausted = config.on_retries_exhausted;
         let final_attempt = ctx.is_final_attempt();
@@ -556,6 +600,9 @@ impl AgentStep {
         if config.backend == AgentBackend::Api {
             record_thread(ctx, &config, &resolved, retained.is_some()).await;
         }
+        // Whether the node's session continues an earlier node's
+        // conversation; an ACP node's is known once its session is open.
+        let mut continued = retained.is_some();
         // A retained thread continues on its own plan, at the route it
         // reached; a fresh session starts this node's plan at its original.
         // Pebble runs the routes after the one reached; the session's plan
@@ -714,6 +761,7 @@ impl AgentStep {
                         resolved = config.resolve(true);
                     }
                     record_thread(ctx, &config, &resolved, resumed).await;
+                    continued = resumed;
                 }
                 // The agent said the session the node was to resume was
                 // still held, in this node or an earlier one, and the node
@@ -845,10 +893,11 @@ impl AgentStep {
             };
         }
         let mut turns = 0;
+        let prompt =
+            config.session_prompt(resolved.fidelity, &run_id, &contract, message, continued);
         let result = Box::pin(run_session(
             &config,
-            resolved.fidelity,
-            &run_id,
+            prompt,
             &contract,
             ctx,
             &mut session,
@@ -1170,14 +1219,12 @@ fn acp_session_event(
 
 async fn run_session(
     config: &AgentConfig,
-    fidelity: Fidelity,
-    run_id: &str,
+    mut prompt: Prompt,
     contract: &Contract,
     ctx: &mut StepCtx,
     session: &mut Session,
     turn_count: &mut u64,
 ) -> Result<Stage, AgentError> {
-    let mut prompt = config.session_prompt(fidelity, run_id, contract);
     let mut repairs = 0_u64;
     // Each turn is marked live for the control service while it runs, so a
     // host's interrupt finds it; a driver built outside the coordinator has

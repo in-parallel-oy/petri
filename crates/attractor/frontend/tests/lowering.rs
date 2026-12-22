@@ -1603,6 +1603,28 @@ fn stdin_source_reads_the_context_or_the_fan_in() {
 }
 
 #[test]
+fn prompt_source_names_a_context_key_on_agent_nodes_only() {
+    let graph = lower_ok(&dot(r#"
+        a [prompt="x", prompt_source="context.human.gate.text"]
+        b [prompt="x", prompt_source="answer"]
+        c [prompt="x"]
+        start -> a -> b -> c -> exit
+    "#));
+    let source = |name: &str| node(&graph, name).step.config.get("prompt_source").cloned();
+    assert_eq!(source("a"), Some(json!("human.gate.text")));
+    assert_eq!(source("b"), Some(json!("answer")));
+    assert_eq!(source("c"), None);
+
+    let codes = codes(&dot(
+        r#"a [prompt="x", prompt_source="context."] start -> a -> exit"#,
+    ));
+    assert!(
+        codes.contains(&"attractor.bad_prompt_source".to_string()),
+        "{codes:?}"
+    );
+}
+
+#[test]
 fn negative_weights_shift_so_the_lowest_is_zero_and_order_holds() {
     let graph = lower_ok(&dot(r#"
         a [prompt="x"]
