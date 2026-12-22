@@ -32,6 +32,7 @@ const HANDLER_SPECIFIC: &[(&str, &[Kind])] = &[
     ("script", &[Kind::Command]),
     ("language", &[Kind::Command]),
     ("stdin_source", &[Kind::Command]),
+    ("prompt_source", &[Kind::Agent]),
     ("duration", &[Kind::Wait]),
     ("max_parallel", &[Kind::Parallel]),
     ("output_retries", &[Kind::Agent, Kind::Prompt, Kind::FanIn]),
